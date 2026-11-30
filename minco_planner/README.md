@@ -151,7 +151,7 @@ source /opt/ros/humble/setup.bash
 python3 scripts/validate_navigation_config.py
 ```
 
-独立`minco_planner.launch.py`的默认参数路径仍指向不存在的`config/minco_planner.yaml`，必须显式传入完整参数（例如包内`config/minco_planner_reality.yaml`）。正式bringup会传根参数文件，不依赖该缺省路径。
+独立`minco_planner.launch.py`不再保留包内旧配置目录，必须显式传入根唯一参数文件（如`ats_sentry_bringup/params/node_params.yaml`）。正式bringup会自动传入根参数文件。
 
 最终导航按[2027方案](../../../docs/nav_acceptance/20261116_2027_final_test_plan.md)通过 `rmuc_2027_mujoco.launch.py` 与 `scripts/s3_mujoco_acceptance.py` 执行真实 B 往返、基地到基地、南坡与六隧道验证。当前已新增贴墙大角度终端转向的 ESDF 侧移掉头、无停车终点修正保持运行参考与 `RELIABLE` 参考轨迹发布契约；物理接触与实车仍待独立验收。
 

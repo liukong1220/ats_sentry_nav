@@ -1,8 +1,7 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from launch_ros.substitutions import FindPackageShare
 
 
 def generate_launch_description():
@@ -12,10 +11,7 @@ def generate_launch_description():
         [
             DeclareLaunchArgument(
                 "params_file",
-                default_value=PathJoinSubstitution(
-                    [FindPackageShare("minco_planner"), "config", "minco_planner.yaml"]
-                ),
-                description="MINCO/JPS/足迹安全参数 YAML 的路径。",
+                description="MINCO/JPS/足迹安全参数 YAML 的路径（如 ats_sentry_bringup/params/node_params.yaml）。",
             ),
             Node(
                 package="minco_planner",
