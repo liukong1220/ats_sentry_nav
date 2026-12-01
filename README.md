@@ -21,15 +21,15 @@ ROGMap 只做环境表示，不做定位；位姿来自 `/localization`。
 | `ats_rog_map_interfaces` | 显式保存地图服务的 schema（`SaveOdomMap.srv`）。 |
 | `ats_rc_esdf` | 二维 signed distance、gradient、unknown 与静态图融合的算法库，被 `ats_rog_map` 和 `minco_planner` 依赖，没有自己的节点。 |
 | `ats_goal_manager` | `/ats_navigate_to_pose` action server、目标状态机、候选参考的提交复核、急停与 `ExecutionCommand` 执行授权。 |
-| `minco_planner` | JPS/A* 图搜索、MINCO 轨迹优化、独立 yaw、矩形足迹门禁与局部修复，详见 [minco_planner/README.md](./minco_planner/README.md)。 |
-| `ats_swerve_mpc` | 全向 SE2 MPC（约束 iLQR），输出 `/cmd_vel/autonomy_raw`；OSQP LTV-QP 只有诊断用的 `qp_shadow` 模式，详见 [ats_swerve_mpc/README.md](./ats_swerve_mpc/README.md)。 |
-| `fake_vel_transform` | 云台 yaw 与底盘速度 frame 的兼容层。 |
+| `minco_planner` | 统一混合 JPS/A* 图搜索、O2 滚动 MINCO S3（`bicubic` 距离场）、独立 yaw、实时 TF 雷达朝向、自适应连续扫掠矩形足迹门禁与局部修复，详见 [minco_planner/README.md](./minco_planner/README.md)。 |
+| `ats_swerve_mpc` | 全向 SE(2) MPC（唯一 `OSQP v1.0.0` 零分配稀疏 SQP-RTI，`solver_mode: qp`），输出 `/cmd_vel/autonomy_raw`，详见 [ats_swerve_mpc/README.md](./ats_swerve_mpc/README.md)。 |
+| `fake_vel_transform` | 云台 yaw 与底盘速度 frame 的兼容层（现行实机入口默认关闭，按需显式开启）。 |
 | `sentry_chassis_vel_transform` | 底盘速度 frame 适配，独立仓库，由 `dependencies.repos` 导入，本仓目录默认为空。 |
 | `ats_cmd_vel_arbiter` | 手动 `/cmd_vel` 与自主 `/cmd_vel/autonomy` 仲裁，唯一输出 `/cmd_vel/selected`。 |
 | `ats_teleop_twist_joy` | 手柄遥控。 |
-| `pointcloud_to_laserscan` | 点云转 LaserScan，只被建图入口 `slam_launch.py` 使用。 |
+| `pointcloud_to_laserscan` | 点云转 LaserScan（保留兼容包；旧 `slam_launch.py` 已移除，现行建图使用 `slam:=true` + `ats_rog_map` `odom` 全局层）。 |
 | `ats_navigation_interfaces` | 导航 action 与 msg（`NavigateToPose`、`PlannerGoal`、`PlannerStatus`、`ExecutionCommand`、`LocalizationStatus`、`PlanningMapStatus`、`PlanningMapSnapshot` 等）。 |
-| `ats_nav_bringup` | 定位、导航、建图和 RViz 的 launch，`static_map_publisher.py`（发布 `/map`）和 Mid360 用户配置。 |
+| `ats_nav_bringup` | 定位、导航和 RViz 的 launch（启动默认值统一收敛在 `config/launch_defaults.yaml`）、`static_map_publisher.py`（发布 `/map`）和 Mid360 用户配置。 |
 | `ats_sentry_nav` | 聚合包，只有依赖声明。 |
 | `third_party/osqp`、`third_party/qdldl` | OSQP 与 QDLDL 源码，由 `ats_swerve_mpc/CMakeLists.txt` 用 `add_subdirectory` 编译。`third_party/COLCON_IGNORE` 让 colcon 不把它们当独立包。 |
 
@@ -156,11 +156,12 @@ RViz 与窗口的使用规则见根仓 `AGENTS.md` 7.1。Gazebo 入口见 [src/s
 | :--- | :--- |
 | `rm_navigation_reality_launch.py` | 实机导航编排，被根 `bringup.launch.py` 包含。必填 `assets_dir`（根仓 `ats_sentry_bringup` 目录），`map`、`prior_pcd_file`、`params_file`、`rviz_config_file` 默认取自 `assets_dir` 下的 `map/<world>.yaml`、`pcd/<world>.pcd`、`params/node_params.yaml`、`rviz/sentry_default_view.rviz`；`world` 默认 `rmul`。另有 `launch_joy_teleop`、`launch_small_gicp_relocalization`、`launch_localization_fusion`、`launch_fake_vel_transform`、`launch_chassis_vel_transform`、`launch_cmd_vel_arbiter`、`require_serial_link`、`require_gimbal_status`、`use_respawn`、`use_robot_state_pub`、`use_rviz`、`log_level` 等。 |
 | `bringup_launch.py` | 依次包含 `localization_launch.py` 与 `navigation_launch.py`。 |
-| `localization_launch.py` | `static_map_publisher.py`（`/map`）、`point_lio`、`small_gicp_relocalization`、`localization_fusion`；关闭 GICP 时改发恒等的静态 `map -> odom`。 |
-| `navigation_launch.py` | `loam_interface`、`sensor_scan_generation`、`terrain_analysis_ext`、`fake_vel_transform`、`chassis_vel_transform`、`cmd_vel_arbiter`、`minco_planner`、`ats_goal_manager`、`ats_swerve_mpc`；`launch_terrain_analysis`（默认 `False`）控制 `terrain_analysis`。 |
-| `slam_launch.py` | 建图：`point_lio`（`pcd_save.pcd_save_en: True`）、`pointcloud_to_laserscan`、`slam_toolbox`、静态 `map -> odom`。 |
+| `localization_launch.py` | `static_map_publisher.py`（`/map`）、`point_lio`、`small_gicp_relocalization`、`localization_fusion`；关闭 GICP 时改发恒等的静态 `map -> odom`；默认值来自 `ats_nav_bringup/config/launch_defaults.yaml`。 |
+| `navigation_launch.py` | `loam_interface`、`sensor_scan_generation`、`terrain_analysis_ext`、`fake_vel_transform`、`chassis_vel_transform`、`cmd_vel_arbiter`、`minco_planner`、`ats_goal_manager`、`ats_swerve_mpc`；`launch_terrain_analysis`（默认 `False`）控制 `terrain_analysis`；默认值来自 `config/launch_defaults.yaml`。 |
 | `prior_pcd_preflight.launch.py` | 先验 PCD 预检；参数 `world`、`prior_pcd_file`、`launch_small_gicp_relocalization`。 |
 | `joy_teleop_launch.py`、`rviz_launch.py`、`robot_state_publisher_launch.py` | 手柄、RViz、机器人模型。 |
+
+> 旧 `slam_launch.py` 已清理移除；无先验建图统一通过 `slam:=true use_identified_odometry:=true` 经 `ats_rog_map` 全局 `odom` 层与 `/rog_map/save_map` 服务完成。
 
 速度链随两个开关变化。根 `bringup.launch.py`、`rm_navigation_reality_launch.py` 和 `navigation_launch.py`
 按下表推导 `mpc_cmd_vel_topic`、`fake_vel_output_topic`、`chassis_vel_input_topic`，`chassis_vel_output_topic` 固定为 `/cmd_vel/autonomy`：
@@ -185,11 +186,10 @@ arbiter 订阅的自主输入 `autonomy_cmd_vel_topic` 默认是 `/cmd_vel/auton
 ```bash
 ros2 launch point_lio point_lio.launch.py                       # 默认 rviz:=True，配置为 config/mid360.yaml
 ros2 launch point_lio point_lio.launch.py rviz:=False \
-  point_lio_cfg_dir:=/绝对路径/config/avia.yaml
+  point_lio_cfg_dir:=/绝对路径/config/mid360.yaml
 ```
 
-参数：`namespace`、`rviz`、`point_lio_cfg_dir`。`config/` 下有 `avia`、`horizon`、`mid360`、`ouster64`、`velody16` 五份参数，
-RViz 配置是 `rviz_cfg/point_lio_replay.rviz`。这个 launch 不被任何实机或仿真入口包含；
+参数：`namespace`、`rviz`、`point_lio_cfg_dir`。`point_lio/config/` 已精简收敛为唯一的 `mid360.yaml`（移除零引用的其他雷达型号配置），RViz 配置是 `rviz_cfg/point_lio_replay.rviz`。这个 launch 不被任何实机或仿真入口包含；
 正式运行的 Point-LIO 参数来自 `node_params.yaml` 的 `point_lio:` 段。Point-LIO 本身的说明见 [point_lio/README.md](./point_lio/README.md)。
 
 ## 参数
@@ -210,19 +210,20 @@ RViz 配置是 `rviz_cfg/point_lio_replay.rviz`。这个 launch 不被任何实�
 
 接口 schema 以 `.msg`、`.srv`、`.action` 为准；行为树 XML、航点 CSV、地图图像和 PCD 是结构化资产，不放进参数 YAML。
 
-2026-11-16三套profile合并后的公共口径：
+现行统一权威口径（`src/ats_sentry_bringup/params/node_params.yaml`，全链统一 `0.05 m` 分辨率）：
 
 | 项目 | 当前值 |
 | --- | --- |
+| 全链分辨率（ROGMap / `odom` 全局层 / terrain / planning） | 统一 `0.05 m`（`odom` 全局层 `40 × 30 m` = `800 × 600`） |
 | 车体长×宽 / 每边余量 | `0.581×0.571 m` / `0.02 m` |
-| ROG车高门 / terrain头顶门 | `0.242+0.007=0.249 m` / `0.249 m` |
-| JPS配置 / 隧道yaw与spin | `jps_safe_distance=0.36` / 均启用；首选搜索净空仍按全yaw半径约0.435592 m抬高 |
-| MINCO参考与最大速度 | `5 m/s`；起点速度保护随正的`max_velocity`，不再固定截到2 m/s |
-| MPC与出口 | `max_vx/max_vy/max_wheel_speed=5 m/s`；平面出口按矢量限幅5 m/s |
-| yaw / 角加速度 / 控制频率与预测窗口 | `3 rad/s` / `2 rad/s²` / 控制 `50 Hz`（按实测 `step_dt` 与预测步长 `60×0.05=3 s` 解耦） |
-| 单轮时间缩放 | `wheel_speed_time_scaling_limit`未启用；不能为恢复旧表而打开 |
+| ROG 车高门 / terrain 头顶门 | `0.242+0.007=0.249 m` / `0.249 m`（`TUNNEL_FREE` 默认开启，2 帧确认） |
+| JPS 配置 / 隧道 yaw 与 spin | `search_algorithm=hybrid`、`jps_safe_distance=0.36`、`clearance_detour_ratio=1.5` / 均启用；首选搜索净空按全 yaw 半径约 `0.435592 m` 抬高 |
+| MINCO 参考与最大速度 / 加速度 | `5 m/s` / `2.0 m/s²`（含 `max_lateral_acceleration=2.0`）；O2 滚动窗口 `10.0 m`、`bicubic` 距离场、`joint_time_budget_ms=8.0` |
+| MPC 求解器与出口 | 唯一 `OSQP v1.0.0 SQP-RTI`（`solver_mode: qp`）；`max_vx/max_vy/max_wheel_speed=5 m/s`、`max_ax/ay/awz=2.0` |
+| yaw / 角加速度 / 控制频率与预测窗口 | `3 rad/s` / `2 rad/s²` / 控制 `50 Hz`（按实测 `step_dt` 与预测步长 `20×0.13=2.60 s` 解耦） |
+| 单轮时间缩放 | `wheel_speed_time_scaling_limit` 未启用；由 MPC 逐轮向量限速与旋转系加速度盒可行投影共同约束 |
 
-5 m/s是待实测的暂定上限，逐轮合成、制动、净空和曲率仍约束实际速度；8–10 m/s未配置。`motor_max_rpm=1348.1359885`是为当前轮速预算反算的暂定等效值，不能写成已测电机规格。MuJoCo MID360为仿真时间10 Hz、LIO IMU 200 Hz，点数和CPU预算见[仿真README](../sim/ats_mujoco_sim/README.md)。
+`5 m/s` 是待实测的暂定上限，逐轮合成、制动、净空和曲率仍约束实际速度；`motor_max_rpm=1348.1359885` 是为当前轮速预算反算的暂定等效值，不能写成已测电机规格。MuJoCo MID360 为仿真时间 `10 Hz`、LIO IMU `200 Hz`，点数和 CPU 预算见 [仿真 README](../sim/ats_mujoco_sim/README.md)。
 
 ## 构建与验证
 
@@ -233,16 +234,14 @@ python3 scripts/validate_navigation_config.py          # 正式参数、launch �
 ros2 launch <pkg> <file> --show-args
 ```
 
-- 编译通过、topic 存在或 RViz 可见都不代替闭环验收；闭环通过 `rmuc_2027_mujoco.launch.py` 与 `scripts/s3_mujoco_acceptance.py` 执行，结果须包含独立终点真值、话题唯一所有权与跟踪证据。
+- 编译通过、topic 存在或 RViz 可见都不代替闭环验收；闭环通过 `rmuc_2027_mujoco.launch.py` 与 `scripts/s3_mujoco_acceptance.py` 执行，结果须包含独立终点真值、话题唯一所有权、`mujoco_geom_normal_v1` 独立物理接触评估与跟踪证据。
 
 ## 已知边界
 
-- `PlannerCandidate.msg` 与 `ExecutionCommand` 的候选关联字段已在 schema 中定义；目前只有
-  `minco_planner/include/minco_planner/nodes/atomic_planning_contract.hpp` 及其测试使用候选结构，正式运行链还没有发布它。
-- 足迹门禁是离散采样（逐点与扫掠），连续 swept footprint 属于后续阶段，不是连续体证明。
-- 实车动力学、制动与 HIL 尚未验证；MuJoCo 的参数和结果不能当作 ATS 实测。
-- 分阶段状态与验收记录见根仓 `AGENTS.md` 与 `docs/`。
-- 11月16日空场d108只验证传感器和执行器，d103/d107导航在有效身份化odom前失败；当前真实隧道、对称点导航速度和2027独立故障矩阵仍未通过。旧局部`tunnel_B`或红框记录不替代当前套件。
+- `PlannerCandidate.msg` 与 `ExecutionCommand` 的候选关联字段已在 schema 中定义；当前正式链通过 `ExecutionCommand` 绑定提交参考与 epoch/generation 门控。
+- 足迹门禁已升级为自适应 Lipschitz 连续扫掠采样（`adaptive_lipschitz_swept_enabled=true`、`swept_min_corner_step_m=0.01 m`），仍属高精度离散采样判定，不代替物理实测。
+- 实车动力学、制动、双 yaw 云台标定与 HIL 尚未验证；MuJoCo 参数和结果不能当作 ATS 实车实测。
+- 最新 Wave 6B-2 已通过项与 Wave 6B-3 剩余收口见根仓 `AGENTS.md`、[主报告](../../docs/调研/无先验地图钻洞高速导航优化调研报告.md) 与 [2027 最终方案](../../docs/nav_acceptance/20261116_2027_final_test_plan.md)。
 
 ## 目录结构
 
@@ -269,7 +268,7 @@ ats_sentry_nav/
 | GCOPTER / MINCO | MINCO S3 轨迹表示与优化基础 | [ZJU-FAST-Lab/GCOPTER](https://github.com/ZJU-FAST-Lab/GCOPTER) |
 | small_gicp | 点云配准与重定位 | [koide3/small_gicp](https://github.com/koide3/small_gicp) |
 | Livox ROS Driver 2 | Livox 设备接入 | [Livox-SDK/livox_ros_driver2](https://github.com/Livox-SDK/livox_ros_driver2) |
-| OSQP / QDLDL | `ats_swerve_mpc` 的 QP 诊断求解器 | [osqp/osqp](https://github.com/osqp/osqp)、[osqp/qdldl](https://github.com/osqp/qdldl) |
+| OSQP / QDLDL | `ats_swerve_mpc` 唯一 SQP-RTI QP 求解器 | [osqp/osqp](https://github.com/osqp/osqp)、[osqp/qdldl](https://github.com/osqp/qdldl) |
 | pointcloud_to_laserscan | 点云转 LaserScan | [ros-perception/pointcloud_to_laserscan](https://github.com/ros-perception/pointcloud_to_laserscan) |
 
 本仓聚合了不同来源与许可证的包：ATS 自研的大多数包为 Apache-2.0；`ats_rog_map` 为 `LGPL-3.0-or-later`

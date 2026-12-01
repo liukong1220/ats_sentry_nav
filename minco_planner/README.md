@@ -114,18 +114,20 @@ reference 和急停由 Goal Manager 发布。速度链细节见仓库根 README�
 | 参数/契约 | 当前有效值与边界 |
 | --- | --- |
 | `footprint_length/width` / `footprint_safety_margin` | `0.581/0.571 m` / `0.02 m`，三套一致 |
-| `jps_safe_distance` | `0.36 m`；首选按全yaw半径约0.435592 m抬高，净空梯子和最终定向足迹门继续生效 |
-| `reference_speed` / `max_velocity` | 均`5.0 m/s`，暂定上限，受曲率、制动、净空与执行器限制 |
-| 起点速度保护 | 正的`max_velocity`同步到内部`initial_state_max_speed`，不再固定截断到2 m/s |
-| `max_acceleration` / `max_lateral_acceleration` | `2.5 / 1.5 m/s²`；MPC平移加速度为2.0 m/s²，尚需完整高速度可执行性验证 |
+| `search_algorithm` / `jps_safe_distance` / `clearance_detour_ratio` | `hybrid` / `0.36 m`（首选按全 yaw 半径约 `0.435592 m` 抬高） / `1.5` |
+| O2 滚动地平线与距离场 | `rolling_horizon_enabled: true`、`rolling_horizon_length_m: 10.0`、`joint_distance_field: bicubic`、`joint_time_budget_ms: 8.0` |
+| `reference_speed` / `max_velocity` | 均 `5.0 m/s`，暂定上限，受曲率、制动、净空与执行器限制 |
+| 起点速度保护 | 正的 `max_velocity` 同步到内部 `initial_state_max_speed`，不再固定截断到 `2 m/s` |
+| `max_acceleration` / `max_lateral_acceleration` | 均统一为 `2.0 m/s²`（与 MPC / 底盘执行器一致，消除前馈加速度过冲） |
 | `yaw_mode` / `yaw_rate_limit` / `yaw_acceleration_limit` | `clearance_aware` / `3.0 rad/s` / `2.0 rad/s²` |
-| `yaw_tunnel_enabled` / `spin_enabled` | 均`true`；安全开阔段请求自旋，隧道/执行约束优先 |
-| `yaw_tangent_symmetry_order` | 矩形足迹用2阶，不沿用旧正方形4阶说明 |
-| `wheel_speed_time_scaling_limit` | 三套未启用，不恢复旧1.45 m/s单轮时间缩放 |
-| `planner_manages_emergency_stop` | 正式链为`false`，Goal Manager拥有已提交reference与急停 |
-| `publish_unsafe_trajectory` | `false`，失败不发布unsafe reference |
-| `local_repair_enabled` | 根实车profile为`false`，MuJoCo覆盖`true`；属于尚未统一的能力项 |
-| ROG / terrain车高门 | 均0.249 m，H2净空、M路线、H3实车仍未验收 |
+| `yaw_tunnel_enabled` / `spin_enabled` / 雷达朝向 | 均 `true`（左右独立侧壁 PCA + 动态预对齐）；无先验探索通过实时 TF `resolveLidarFovYawOffsetRad()` 读取 `lidar_frame`（`front_mid360`）朝向 |
+| `yaw_tangent_symmetry_order` | 矩形足迹用 2 阶，不沿用旧正方形 4 阶说明 |
+| 自适应连续扫掠足迹门 | `adaptive_lipschitz_swept_enabled: true`、`swept_max_corner_step_cells: 0.5`、`swept_min_corner_step_m: 0.01` |
+| `wheel_speed_time_scaling_limit` | 未启用，不恢复旧 `1.45 m/s` 单轮时间缩放 |
+| `planner_manages_emergency_stop` | 正式链为 `false`，Goal Manager 拥有已提交 reference 与急停 |
+| `publish_unsafe_trajectory` | `false`，失败不发布 unsafe reference |
+| `local_repair_enabled` / `escape_from_contact_enabled` | 已统一收敛至根 `node_params.yaml` 为 `true`（`search_radius: 0.50`，`max_contact_depth: 0.05`） |
+| ROG / terrain 车高门 | 均 `0.249 m`，实车 H2/H3 净空尚未验收 |
 
 前述planYaw算法支持局部时间缩放，不表示当前已打开该功能。单轮5 m/s限制由MPC和底盘执行链继续拥有，平移叠加自旋不能越过轮速预算。ROG高度门属于地图侧，不由本规划器重复膨胀。
 
@@ -153,6 +155,6 @@ python3 scripts/validate_navigation_config.py
 
 独立`minco_planner.launch.py`不再保留包内旧配置目录，必须显式传入根唯一参数文件（如`ats_sentry_bringup/params/node_params.yaml`）。正式bringup会自动传入根参数文件。
 
-最终导航按[2027方案](../../../docs/nav_acceptance/20261116_2027_final_test_plan.md)通过 `rmuc_2027_mujoco.launch.py` 与 `scripts/s3_mujoco_acceptance.py` 执行真实 B 往返、基地到基地、南坡与六隧道验证。当前已新增贴墙大角度终端转向的 ESDF 侧移掉头、无停车终点修正保持运行参考与 `RELIABLE` 参考轨迹发布契约；物理接触与实车仍待独立验收。
+最终导航按 [2027 方案](../../../docs/nav_acceptance/20261116_2027_final_test_plan.md) 通过 `rmuc_2027_mujoco.launch.py` 与 `scripts/s3_mujoco_acceptance.py` 执行双阶段验收（含 `mujoco_geom_normal_v1` 独立物理接触评估）。当前源码已模块化拆分至 `<= 1000` 行，落地 O2 滚动裁剪拼接、`bicubic` 距离场、实时 TF 雷达朝向、起点/终端 ESDF 侧移掉头、无停车终点修正保持运行参考与 `RELIABLE` 参考轨迹发布契约；Wave 6B-2 无窗口实测已通过 Stage A `B2`/`B1`（`3.561 m/s`）/`V1`（`3.148 m/s`）/`T1` 及 Stage B `B1_mapless`/`obstacle_and_dynamic`/22 点 Phase 1，剩余 5 cm `T2`/`T3` 接缝复验、`no_path` 故障、`5 m/s` 高速段与实车联调归入 Wave 6B-3 / 6C / 7。
 
 MINCO许可证与归属见[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
