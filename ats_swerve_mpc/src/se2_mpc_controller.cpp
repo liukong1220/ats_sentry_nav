@@ -250,9 +250,9 @@ std::vector<Control> Se2MpcController::buildNominalControls(
         computeRotatingAccelBox(previous, step_dt, config_, carried_prev,
                                 box_lo, box_hi);
         const std::array<Control, 3> oct_anchors{{
-            clampToBox(previous, box_lo, box_hi),
             clampToBox(carried_prev, box_lo, box_hi),
             clampToBox(Control::Zero(), box_lo, box_hi),
+            clampToBox(previous, box_lo, box_hi),
         }};
         bool found_anchor = false;
         Control anchor = oct_anchors[0];
@@ -548,25 +548,25 @@ Control Se2MpcController::clampIncrement(const Control &target,
     return viol;
   };
 
-  // 在凸盒 [box_lo, box_hi] 内寻找可行锚点，避免高速转弯时 previous 落于盒外导致
-  // 二分回退破坏旋转系惯性加速度硬约束。
-  const Control p_box = clampToBox(previous, box_lo, box_hi);
+  // 在凸盒 [box_lo, box_hi] 内优先选择旋转搬运后的惯性恒速锚点 cp_box，
+  // 避免高速自旋时把未旋转的 previous 作为锚点向世界系注入虚假科氏侧推加速度。
   const Control cp_box = clampToBox(carried_previous, box_lo, box_hi);
+  const Control p_box = clampToBox(previous, box_lo, box_hi);
   const Control z_box = clampToBox(Control::Zero(), box_lo, box_hi);
   const std::array<Control, 8> anchors{{
-      p_box,
       cp_box,
-      clampToBox(clampControl(p_box, nullptr), box_lo, box_hi),
       clampToBox(clampControl(cp_box, nullptr), box_lo, box_hi),
-      Control(p_box(0), p_box(1), z_box(2)),
       Control(cp_box(0), cp_box(1), z_box(2)),
-      Control(z_box(0), z_box(1), p_box(2)),
+      Control(z_box(0), z_box(1), cp_box(2)),
       z_box,
+      p_box,
+      clampToBox(clampControl(p_box, nullptr), box_lo, box_hi),
+      Control(p_box(0), p_box(1), z_box(2)),
   }};
 
   bool found_strict_anchor = false;
-  Control anchor = p_box;
-  Control best_mod_cand = p_box;
+  Control anchor = cp_box;
+  Control best_mod_cand = cp_box;
   double best_mod_viol = 1e9;
   for (const auto &c : anchors) {
     if (isStrictlyAdmissible(c)) {

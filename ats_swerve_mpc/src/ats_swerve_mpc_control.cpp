@@ -336,9 +336,21 @@ void AtsSwerveMpcNode::onControlTimer() {
         scaled_target.head<2>() *= (target_speed / linear_speed);
       }
     } else {
-      // kBrake 表示预测在制动窗内进入负净空，三轴等比减速（含 wz），
-      // 防止线速度刹停而角速度继续旋转把矩形角点扫进弯道内墙。
-      scaled_target *= rollout_safety.speed_scale;
+      // kBrake 表示预测在制动窗内进入负净空：若原地朝目标偏航旋转不恶化足迹净空（如斜角卡在
+      // 窄洞口需先回正车头），仅对平移制动并保留有界回正角速度，避免 50 Hz 乘衰死锁在 0.01 rad/s；
+      // 若旋转本身会扫向内墙则保持三轴严格等比制动。
+      if (rollout_safety.pure_yaw_safe) {
+        scaled_target.head<2>() *= rollout_safety.speed_scale;
+        constexpr double kBrakeAlignWzCap = 1.2;
+        const double abs_wz = std::abs(scaled_target(2));
+        if (abs_wz > kBrakeAlignWzCap) {
+          const double capped_wz =
+              std::max(kBrakeAlignWzCap, abs_wz * rollout_safety.speed_scale);
+          scaled_target(2) = std::copysign(capped_wz, scaled_target(2));
+        }
+      } else {
+        scaled_target *= rollout_safety.speed_scale;
+      }
     }
     last_control_ = controller_->clampStepIncrement(
         scaled_target, snapshot.last_control_before_solve,

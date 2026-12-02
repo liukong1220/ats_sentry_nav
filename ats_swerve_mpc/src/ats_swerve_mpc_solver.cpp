@@ -252,6 +252,18 @@ AtsSwerveMpcNode::evaluateRolloutFootprintSafety(
       eval.speed_scale = std::min(eval.speed_scale, scale);
     }
   }
+  if (eval.level == RolloutSafetyLevel::kBrake && rollout_states.size() >= 2U) {
+    const double dyaw = std::atan2(
+        std::sin(rollout_states[1](2) - rollout_states[0](2)),
+        std::cos(rollout_states[1](2) - rollout_states[0](2)));
+    if (std::abs(dyaw) > 1e-4) {
+      State yaw_probe = rollout_states.front();
+      yaw_probe(2) += std::clamp(dyaw, -0.15, 0.15);
+      bool probe_free = true;
+      const double yaw_clr = evalPoseClearance(yaw_probe, probe_free);
+      eval.pure_yaw_safe = probe_free && yaw_clr >= init_clearance - 0.002;
+    }
+  }
   return eval;
 }
 

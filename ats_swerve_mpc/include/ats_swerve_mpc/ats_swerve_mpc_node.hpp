@@ -67,6 +67,7 @@ private:
     RolloutSafetyLevel level = RolloutSafetyLevel::kSafe;
     double speed_scale = 1.0;
     double min_footprint_clearance_m = std::numeric_limits<double>::infinity();
+    bool pure_yaw_safe = false;
   };
 
   struct CommandHistorySample {
