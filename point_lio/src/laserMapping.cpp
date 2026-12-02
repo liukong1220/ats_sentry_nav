@@ -101,7 +101,22 @@ void publish_frame_world(
 {
   if (scan_pub_en) {
     sensor_msgs::msg::PointCloud2 laserCloudmsg;
-    pcl::toROSMsg(*feats_down_world, laserCloudmsg);
+    const std::size_t scan_n = feats_down_world->size();
+    const std::size_t cap_n = static_cast<std::size_t>(scan_max_points);
+    if (cap_n >= 2U && scan_n > cap_n) {
+      // Same time-uniform thinning as max_surf_points, so the mapping load stays bounded
+      // when the estimator keeps more points than the map needs.
+      PointCloudXYZI scan;
+      scan.points.reserve(cap_n);
+      for (std::size_t i = 0; i < cap_n; ++i) {
+        scan.points.push_back(feats_down_world->points[(i * (scan_n - 1)) / (cap_n - 1)]);
+      }
+      scan.width = static_cast<std::uint32_t>(scan.points.size());
+      scan.height = 1;
+      pcl::toROSMsg(scan, laserCloudmsg);
+    } else {
+      pcl::toROSMsg(*feats_down_world, laserCloudmsg);
+    }
 
     laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
     laserCloudmsg.header.frame_id = "camera_init";

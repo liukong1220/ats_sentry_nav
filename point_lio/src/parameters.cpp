@@ -33,6 +33,7 @@ int pcd_save_interval;
 std::vector<double> gravity;
 bool pcd_save_en, extrinsic_est_en = true;
 bool scan_pub_en;
+int scan_max_points = 0;
 shared_ptr<Preprocess> p_pre;
 shared_ptr<ImuProcess> p_imu;
 double time_update_last = 0.0, time_current = 0.0, time_predict_last_const = 0.0, t_last = 0.0;
@@ -163,6 +164,10 @@ void readParameters(std::shared_ptr<rclcpp::Node> & nh)
 
     nh->declare_parameter<bool>("publish.scan_publish_en", true);
     nh->get_parameter("publish.scan_publish_en", scan_pub_en);
+    // Mapping consumers get at most this many points per scan; 0 publishes the estimator set.
+    nh->declare_parameter<int>("publish.scan_max_points", scan_max_points);
+    nh->get_parameter("publish.scan_max_points", scan_max_points);
+    scan_max_points = std::max(0, scan_max_points);
 
     nh->declare_parameter<bool>("pcd_save.pcd_save_en", false);
     nh->get_parameter("pcd_save.pcd_save_en", pcd_save_en);
@@ -310,9 +315,11 @@ void logEffectiveParameters(const std::shared_ptr<rclcpp::Node> & nh)
   RCLCPP_INFO(
     nh->get_logger(),
     "[point_lio 生效参数] publish: scan_publish_en=%s publish_odometry_without_downsample=%s "
-    "imu_odom_en=%s imu_odom_rate_hz=%.1f batch_update_size=%d max_surf_points=%d",
+    "imu_odom_en=%s imu_odom_rate_hz=%.1f batch_update_size=%d max_surf_points=%d "
+    "scan_max_points=%d",
     scan_pub_en ? "true" : "false", publish_odometry_without_downsample ? "true" : "false",
-    imu_odom_en ? "true" : "false", imu_odom_rate_hz, batch_update_size, max_surf_points);
+    imu_odom_en ? "true" : "false", imu_odom_rate_hz, batch_update_size, max_surf_points,
+    scan_max_points);
   if (std::all_of(extrinT.begin(), extrinT.end(), [](double v) { return v == 0.0; })) {
     RCLCPP_WARN(
       nh->get_logger(),

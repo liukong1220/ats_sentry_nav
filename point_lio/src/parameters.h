@@ -59,6 +59,7 @@ extern int pcd_save_interval;
 extern std::vector<double> gravity;
 extern bool pcd_save_en;
 extern bool scan_pub_en;
+extern int scan_max_points;
 extern shared_ptr<Preprocess> p_pre;
 extern shared_ptr<ImuProcess> p_imu;
 extern bool is_first_frame;
