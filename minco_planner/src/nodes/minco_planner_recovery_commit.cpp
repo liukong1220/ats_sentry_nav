@@ -14,11 +14,7 @@ void MincoPlannerNode::applyTerminalYawRelocationAndSidestep(
   double active_goal_yaw, bool active_is_final_goal,
   ReferenceTrajectory & reference, FootprintSafetyResult & safety)
 {
-  // 终端原地转向重定位与全向侧移掉头：
-  // 1) 当冲突全部落在终端近域窗口（含起点即终点的纯原地转向）时，先尝试沿路径提前转向；
-  // 2) 当沿路径候选全被拒，或虽安全但原地大角度转向的足迹净空极薄（< 6 cm，易被厘米级
-  //    轮系滑移推入墙壁）时，利用四舵轮全向能力先保持当前航向侧移到开阔 ESDF 区域掉头，
-  //    再保持目标航向平移至终点。所有候选仍过同一套零冲突矩形足迹、扫掠与洞口对齐门禁。
+  // 终端原地转向重定位与全向侧移掉头：提前转向或侧移至开阔区掉头，所有候选均过同一足迹与洞口门禁。
   const double comfortable_rotation_clearance_m = terminal_rotation_comfortable_clearance_m_;
   const std::size_t relocation_tail_start = terminalCoincidentTailStart(reference);
   const bool unsafe_terminal_rotation = !safety.safe && (
@@ -669,8 +665,7 @@ void MincoPlannerNode::finalizeAndCommitReference(
       map_snapshot->generation);
     return;
   }
-  if (keep_active_reference && committed_for_start &&
-    selected_trace.seed_scale < 0.99 && reference.points.size() >= 2U)
+  if (keep_active_reference && committed_for_start && reference.points.size() >= 2U)
   {
     const double seed_speed = std::hypot(replan_start.vx, replan_start.vy);
     const double head_dv = std::hypot(
@@ -884,13 +879,26 @@ void MincoPlannerNode::finalizeAndCommitReference(
       static_cast<unsigned long long>(plan_wall_stats_.plan_over_budget),
       has_spliced_tail ? 1 : 0, search_result.partial ? 1 : 0);
   }
+  const double commit_elapsed_sec = std::max(0.0, (now() - plan_begin_time).seconds());
+  if (keep_active_reference && replan_start.source == ReplanStartSource::kCommitted &&
+    commit_elapsed_sec > replan_start.start_delay_sec + 0.04 &&
+    std::hypot(replan_start.vx, replan_start.vy) > 0.35)
+  {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), log_throttle_ms_,
+      "【无停车重规划拒绝】起点前瞻已过期(elapsed=%.3fs > lead=%.3fs)，保留当前安全参考。",
+      commit_elapsed_sec, replan_start.start_delay_sec);
+    fail(ats_navigation_interfaces::msg::PlannerStatus::FAILURE_OPTIMIZER, map_snapshot->generation);
+    return;
+  }
+  const double remaining_origin_delay =
+    std::max(0.0, replan_start.start_delay_sec - commit_elapsed_sec);
   if (!publishReferenceIfCurrent(map_snapshot, map_health_epoch,
                                  control_reference, reference, goal_id, localization_epoch,
                                  plan_request_sequence, map_publication_sequence, yaw_authority,
                                  report_status, telemetry,
                                  control_from_grid.header.frame_id.empty() ?
                                  nullptr : &control_from_grid,
-                                 replan_start.start_delay_sec,
+                                 remaining_origin_delay,
                                  keep_active_reference,
                                  search_result.scan_turn)) {
     RCLCPP_WARN_THROTTLE(
@@ -902,10 +910,6 @@ void MincoPlannerNode::finalizeAndCommitReference(
   }
   mapless_consecutive_rejects_ = 0;
   if (committed_for_start) {
-    // 只有无停车重规划才有这一行（不节流，每次建议重规划一行）。source=committed 表示新起点
-    // 取自旧参考，measured 表示退回实测，reason 说明原因。start_gap 是新起点到请求时实测
-    // 位姿的距离，约等于 车速*plan_lead；拿它和提交时刻车的实际位置比，就是新参考采用瞬间
-    // 的起点间隙。plan_ms 为进入 planGoal 到提交的节点时钟耗时，plan_wall_ms 为同段墙钟耗时。
     const double plan_ms = (now() - plan_begin_time).seconds() * 1000.0;
     const double plan_wall_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - plan_wall_begin).count();
@@ -922,7 +926,7 @@ void MincoPlannerNode::finalizeAndCommitReference(
       replan_start.source == ReplanStartSource::kCommitted ? "committed" : "measured",
       replanStartReasonName(replan_start.reason), replan_frame_matches ? 1 : 0,
       replan_elapsed_sec, replan_start.progress, replan_elapsed_sec - replan_start.progress,
-      replan_start.t_ref, replan_start.start_delay_sec, replan_start.deviation,
+      replan_start.t_ref, remaining_origin_delay, replan_start.deviation,
       replan_start_params_.plan_lead_sec, replan_start_params_.deviation_max_m,
       measured_start_x, measured_start_y, start.pose.position.x, start.pose.position.y,
       tf2::getYaw(start.pose.orientation), start_gap, replan_start.vx, replan_start.vy,
@@ -939,17 +943,14 @@ void MincoPlannerNode::finalizeAndCommitReference(
   durations.setf(std::ios::fixed);
   durations.precision(3);
   for (std::size_t index = 0; index < quality.segment_durations.size(); ++index) {
-    if (index > 0U) {
-      durations << ',';
-    }
+    if (index > 0U) {durations << ',';}
     durations << quality.segment_durations[index];
   }
   RCLCPP_INFO_THROTTLE(
     get_logger(), *get_clock(), log_throttle_ms_,
     "【规划完成】planned generation=%llu snapshot_publication=%llu "
-    "raw_points=%zu preprocessed_points=%zu "
-    "esdf_refined_points=%zu reference_points=%zu length=%.2f time=%.2f collisions=%zu "
-    "footprint_collisions=%zu swept_collisions=%zu "
+    "raw_points=%zu preprocessed_points=%zu esdf_refined_points=%zu reference_points=%zu "
+    "length=%.2f time=%.2f collisions=%zu footprint_collisions=%zu swept_collisions=%zu "
     "collision_indices=%s occupancy_digest=%s content_digest=%s grid_topic=%s validation_frame=%s "
     "fallback=%d local_repair=%d optimization_failure_reason=%s escape_prefix_end=%zu "
     "expanded=%d yaw_authority=%u center_clearance=%.3f footprint_clearance=%.3f "
@@ -959,8 +960,7 @@ void MincoPlannerNode::finalizeAndCommitReference(
     "joint_pieces=%d joint_iterations=%d joint_evaluations=%d joint_termination=%s "
     "joint_cost=%.3f->%.3f joint_wall_ms=%.3f joint_satisfied=%d joint_center_violation=%.3f "
     "joint_footprint_violation=%.3f joint_guide_excess=%.3f joint_v_excess=%.3f "
-    "joint_a_excess=%.3f "
-    "joint_lat_excess=%.3f segment_durations=[%s]",
+    "joint_a_excess=%.3f joint_lat_excess=%.3f segment_durations=[%s]",
     static_cast<unsigned long long>(map_snapshot->generation),
     static_cast<unsigned long long>(map_publication_sequence), search_result.path.poses.size(),
     selected_trace.preprocessed_guide.poses.size(), selected_trace.esdf_refined_guide.poses.size(),

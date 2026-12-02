@@ -38,6 +38,7 @@ inline bool finitePose(const geometry_msgs::msg::Pose & pose)
 
 bool isLocalDirectNoPathSealed(
   const nav_msgs::msg::OccupancyGrid & grid,
+  const nav_msgs::msg::OccupancyGrid * global_grid,
   const std::vector<double> * conservative_squared,
   const geometry_msgs::msg::PoseStamped & start,
   const geometry_msgs::msg::PoseStamped & goal,
@@ -360,6 +361,151 @@ inline bool isOptimisticPathBlocked(
     }
   }
   return false;
+}
+
+inline bool goalFootprintAreaHasUnknown(
+  const nav_msgs::msg::OccupancyGrid & grid, double gx, double gy, double radius_m)
+{
+  if (grid.info.resolution <= 0.0 || grid.info.width == 0U || grid.info.height == 0U) {
+    return true;
+  }
+  int cx = 0;
+  int cy = 0;
+  std::int8_t val = -1;
+  if (!sampleOccupancyGridCell(grid, gx, gy, val, &cx, &cy)) {
+    return true;
+  }
+  const double res = grid.info.resolution;
+  const int r_cells = std::max(1, static_cast<int>(std::ceil(radius_m / res)));
+  const double r_sq = (radius_m + 0.5 * res) * (radius_m + 0.5 * res);
+  const int w = static_cast<int>(grid.info.width);
+  const int h = static_cast<int>(grid.info.height);
+  for (int dy = -r_cells; dy <= r_cells; ++dy) {
+    const int iy = cy + dy;
+    for (int dx = -r_cells; dx <= r_cells; ++dx) {
+      const int ix = cx + dx;
+      const double wx = grid.info.origin.position.x + (static_cast<double>(ix) + 0.5) * res;
+      const double wy = grid.info.origin.position.y + (static_cast<double>(iy) + 0.5) * res;
+      if ((wx - gx) * (wx - gx) + (wy - gy) * (wy - gy) > r_sq) {continue;}
+      if (ix < 0 || iy < 0 || ix >= w || iy >= h) {return true;}
+      if (grid.data[static_cast<std::size_t>(iy) * grid.info.width + static_cast<std::size_t>(ix)] < 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+inline bool resolveMappedFreeGoalNearby(
+  const nav_msgs::msg::OccupancyGrid & grid,
+  const geometry_msgs::msg::PoseStamped & goal,
+  int obstacle_threshold,
+  geometry_msgs::msg::PoseStamped & out_goal)
+{
+  out_goal = goal;
+  int cx = 0;
+  int cy = 0;
+  std::int8_t val = -1;
+  if (!sampleOccupancyGridCell(grid, goal.pose.position.x, goal.pose.position.y, val, &cx, &cy)) {
+    return false;
+  }
+  if (val >= 0 && val < obstacle_threshold) {
+    return true;
+  }
+  const int w = static_cast<int>(grid.info.width);
+  const int h = static_cast<int>(grid.info.height);
+  const double res = grid.info.resolution;
+  const double yaw = tf2::getYaw(grid.info.origin.orientation);
+  const double c = std::cos(yaw);
+  const double s = std::sin(yaw);
+  int best_d2 = std::numeric_limits<int>::max();
+  int best_ix = -1;
+  int best_iy = -1;
+  for (int dy = -2; dy <= 2; ++dy) {
+    for (int dx = -2; dx <= 2; ++dx) {
+      const int ix = cx + dx;
+      const int iy = cy + dy;
+      if (ix < 0 || iy < 0 || ix >= w || iy >= h) {continue;}
+      const std::int8_t v =
+        grid.data[static_cast<std::size_t>(iy) * grid.info.width + static_cast<std::size_t>(ix)];
+      if (v >= 0 && v < obstacle_threshold) {
+        const int d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) {
+          best_d2 = d2;
+          best_ix = ix;
+          best_iy = iy;
+        }
+      }
+    }
+  }
+  if (best_ix < 0) {return false;}
+  const double lx = (static_cast<double>(best_ix) + 0.5) * res;
+  const double ly = (static_cast<double>(best_iy) + 0.5) * res;
+  out_goal.pose.position.x = grid.info.origin.position.x + c * lx - s * ly;
+  out_goal.pose.position.y = grid.info.origin.position.y + s * lx + c * ly;
+  return true;
+}
+
+inline double computeKnownPrefixArcLength(
+  const nav_msgs::msg::Path & path,
+  const nav_msgs::msg::OccupancyGrid & local_grid,
+  int obstacle_threshold,
+  double max_arc_m = 5.5)
+{
+  double known_s = 0.0;
+  for (std::size_t i = 0; i < path.poses.size(); ++i) {
+    const auto & p = path.poses[i].pose.position;
+    if (i > 0U) {
+      const auto & prev = path.poses[i - 1U].pose.position;
+      known_s += std::hypot(p.x - prev.x, p.y - prev.y);
+    }
+    std::int8_t lv = -1;
+    const bool in_local = sampleOccupancyGridCell(local_grid, p.x, p.y, lv);
+    if ((!in_local || lv < 0 || lv >= obstacle_threshold) && i > 0U) {
+      break;
+    }
+    if (known_s >= max_arc_m) {
+      break;
+    }
+  }
+  return known_s;
+}
+
+template<typename TabooContainer>
+inline nav_msgs::msg::OccupancyGrid stampFrontierTabooOnGrid(
+  const nav_msgs::msg::OccupancyGrid & src, const TabooContainer & taboo, bool apply_taboo,
+  double radius_m, const geometry_msgs::msg::Point & start_pos,
+  const geometry_msgs::msg::Point & goal_pos)
+{
+  nav_msgs::msg::OccupancyGrid out = src;
+  if (!apply_taboo || taboo.empty() || out.info.resolution <= 0.0) {return out;}
+  const double gres = out.info.resolution;
+  const double gox = out.info.origin.position.x;
+  const double goy = out.info.origin.position.y;
+  const int gw = static_cast<int>(out.info.width);
+  const int gh = static_cast<int>(out.info.height);
+  const int r_cells = std::max(1, static_cast<int>(std::ceil(radius_m / gres)));
+  for (const auto & e : taboo) {
+    const int cx = static_cast<int>(std::floor((e.x - gox) / gres));
+    const int cy = static_cast<int>(std::floor((e.y - goy) / gres));
+    for (int dy = -r_cells; dy <= r_cells; ++dy) {
+      const int iy = cy + dy;
+      if (iy < 0 || iy >= gh) {continue;}
+      for (int dx = -r_cells; dx <= r_cells; ++dx) {
+        const int ix = cx + dx;
+        if (ix < 0 || ix >= gw) {continue;}
+        const double wx = gox + (static_cast<double>(ix) + 0.5) * gres;
+        const double wy = goy + (static_cast<double>(iy) + 0.5) * gres;
+        if (std::hypot(wx - e.x, wy - e.y) > radius_m) {continue;}
+        if (std::hypot(wx - start_pos.x, wy - start_pos.y) < 0.85 ||
+          std::hypot(wx - goal_pos.x, wy - goal_pos.y) < 0.65) {continue;}
+        auto & cell = out.data[static_cast<std::size_t>(iy) * static_cast<std::size_t>(gw) +
+          static_cast<std::size_t>(ix)];
+        if (cell < 0) {cell = 100;}
+      }
+    }
+  }
+  return out;
 }
 
 

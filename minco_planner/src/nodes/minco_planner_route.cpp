@@ -16,6 +16,7 @@ namespace node_detail
 // 40x30 m global layer).
 bool isLocalDirectNoPathSealed(
   const nav_msgs::msg::OccupancyGrid & grid,
+  const nav_msgs::msg::OccupancyGrid * global_grid,
   const std::vector<double> * conservative_squared,
   const geometry_msgs::msg::PoseStamped & start,
   const geometry_msgs::msg::PoseStamped & goal,
@@ -134,18 +135,48 @@ bool isLocalDirectNoPathSealed(
   const GridOccupancyPolicy opt_policy{obstacle_value_threshold, false};
   const std::vector<double> opt_sq = computeBlockedSquaredDistanceCells(grid, opt_policy);
 
-  // (A) If start's known-free traversable component does NOT reach the 12x12 m border (e.g.
-  // an enclosed 10x10 m room with a wall-to-wall barrier, or a robot at an arena edge),
-  // distinguish a confirmed-obstacle barrier from an unmapped interior corridor (like a bridge
-  // ahead in a LiDAR blind spot): if even optimistic BFS (unknown passable, only confirmed
-  // obstacles block) inside the +/-1.5 m direct corridor between start and goal cannot connect
-  // them, then start and goal are separated by a confirmed barrier with no local escape.
-  bool conservative_start_border = false;
-  bool conservative_start_goal = false;
-  bfsComponent(
-    *conservative_squared, false, false, sx, sy, gx, gy,
-    conservative_start_border, conservative_start_goal);
-  if (!conservative_start_border) {
+  // (A) When the overall explored map is still compact (<= 11.2 m x 11.2 m, e.g. an enclosed
+  // 10x10 m room with a wall-to-wall barrier regardless of where the robot stands inside it,
+  // avoiding false flip-flops when the sliding 12x12 m window shifts off-center and avoiding
+  // false seals on elevated highlands in large explored arenas), check whether even optimistic
+  // BFS inside the direct corridor between start and goal is blocked by confirmed obstacles.
+  bool explored_region_is_compact = false;
+  if (global_grid != nullptr && !global_grid->data.empty() &&
+    global_grid->info.resolution > 0.0F && global_grid->info.width > 0U &&
+    global_grid->info.height > 0U)
+  {
+    const int gw = static_cast<int>(global_grid->info.width);
+    const int gh = static_cast<int>(global_grid->info.height);
+    int min_gx = gw;
+    int max_gx = -1;
+    int min_gy = gh;
+    int max_gy = -1;
+    for (int gy = 0; gy < gh; ++gy) {
+      const std::size_t row = static_cast<std::size_t>(gy) * static_cast<std::size_t>(gw);
+      for (int gx = 0; gx < gw; ++gx) {
+        if (global_grid->data[row + static_cast<std::size_t>(gx)] >= 0) {
+          min_gx = std::min(min_gx, gx);
+          max_gx = std::max(max_gx, gx);
+          min_gy = std::min(min_gy, gy);
+          max_gy = std::max(max_gy, gy);
+        }
+      }
+    }
+    if (max_gx >= min_gx && max_gy >= min_gy) {
+      const double gres = static_cast<double>(global_grid->info.resolution);
+      const double span_x = static_cast<double>(max_gx - min_gx + 1) * gres;
+      const double span_y = static_cast<double>(max_gy - min_gy + 1) * gres;
+      explored_region_is_compact = (span_x <= 11.2 && span_y <= 11.2);
+    }
+  } else {
+    bool conservative_start_border = false;
+    bool conservative_start_goal = false;
+    bfsComponent(
+      *conservative_squared, false, false, sx, sy, gx, gy,
+      conservative_start_border, conservative_start_goal);
+    explored_region_is_compact = !conservative_start_border;
+  }
+  if (explored_region_is_compact) {
     bool opt_corridor_border = false;
     bool opt_corridor_goal = false;
     bfsComponent(

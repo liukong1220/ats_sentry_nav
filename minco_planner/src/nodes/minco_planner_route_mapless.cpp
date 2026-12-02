@@ -266,19 +266,32 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
           return approach;
         }
       }
-      // Robot is already close to an observed goal whose tolerance disk has no footprint-safe pose.
-      global_route_.reset();
-      direct.success = false;
-      direct.partial = false;
-      direct.reason = "no path";
-      direct.expanded_nodes = std::max(direct.expanded_nodes, 2);
-      return direct;
+      // Only fail deterministically as no-path when the close-range goal footprint is fully
+      // observed (confirmed occupied); if unknown cells still touch the goal footprint, fall
+      // through to blind-spot scan-turn / frontier inspection instead of stalling on E-stop.
+      const double goal_fp_r =
+        0.5 * std::hypot(footprint_params_.length, footprint_params_.width) +
+        footprint_params_.safety_margin + goal_pose_admission_params_.position_tolerance_m;
+      if (!goalFootprintAreaHasUnknown(grid, goal.pose.position.x, goal.pose.position.y, goal_fp_r)) {
+        global_route_.reset();
+        direct.success = false;
+        direct.partial = false;
+        direct.reason = "no path";
+        direct.expanded_nodes = std::max(direct.expanded_nodes, 2);
+        return direct;
+      }
     }
     // Only short-circuit to deterministic FAILURE_NO_PATH when the local topology confirms either
     // start or goal is physically sealed inside the 12x12 m window; otherwise fall through to the
     // 40x30 m global search so detours that leave the local window (e.g. descending a bridge ramp)
     // still succeed.
-    if ((direct.reason == "no path" || direct.reason == "goal is occupied") &&
+    const bool has_valid_known_global_route =
+      global_route_ && global_route_->known_only &&
+      global_route_->goal_uuid == goal_uuid &&
+      global_route_->goal_id == goal_id &&
+      global_route_->localization_epoch == localization_epoch;
+    if (!has_valid_known_global_route &&
+      (direct.reason == "no path" || direct.reason == "goal is occupied") &&
       direct.expanded_nodes > 1)
     {
       const double local_floor = search_clearance_floor_configured_
@@ -286,7 +299,8 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
         : footprintConsistentClearanceFloor(
           inscribed_footprint_radius_, grid.info.resolution, preferred_search_clearance_);
       if (isLocalDirectNoPathSealed(
-          grid, squared, start, goal, local_floor, obstacle_value_threshold_))
+          grid, snapshot->global_grid ? &(*snapshot->global_grid) : nullptr,
+          squared, start, goal, local_floor, obstacle_value_threshold_))
       {
         global_route_.reset();
         direct.success = false;
@@ -338,47 +352,9 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
 
   // (3) 40x30 m Optimistic Global Search (unknown traversable with gentle penalty) + caching.
   auto buildTabooedGlobalGrid = [&](bool apply_taboo) {
-      nav_msgs::msg::OccupancyGrid out = *snapshot->global_grid;
-      if (!apply_taboo || frontier_taboo_.empty() || out.info.resolution <= 0.0) {
-        return out;
-      }
-      const double gres = out.info.resolution;
-      const double gox = out.info.origin.position.x;
-      const double goy = out.info.origin.position.y;
-      const int gw = static_cast<int>(out.info.width);
-      const int gh = static_cast<int>(out.info.height);
-      const double r_taboo = frontier_taboo_radius_m_;
-      const int r_cells = std::max(1, static_cast<int>(std::ceil(r_taboo / gres)));
-      for (const auto & e : frontier_taboo_) {
-        const int cx = static_cast<int>(std::floor((e.x - gox) / gres));
-        const int cy = static_cast<int>(std::floor((e.y - goy) / gres));
-        for (int dy = -r_cells; dy <= r_cells; ++dy) {
-          const int iy = cy + dy;
-          if (iy < 0 || iy >= gh) {continue;}
-          for (int dx = -r_cells; dx <= r_cells; ++dx) {
-            const int ix = cx + dx;
-            if (ix < 0 || ix >= gw) {continue;}
-            const double wx = gox + (static_cast<double>(ix) + 0.5) * gres;
-            const double wy = goy + (static_cast<double>(iy) + 0.5) * gres;
-            if (std::hypot(wx - e.x, wy - e.y) > r_taboo) {continue;}
-            // Never stamp over the robot's immediate exit zone or the final goal.
-            if (std::hypot(wx - start.pose.position.x, wy - start.pose.position.y) < 0.85 ||
-              std::hypot(wx - goal.pose.position.x, wy - goal.pose.position.y) < 0.65)
-            {
-              continue;
-            }
-            // Taboo only masks unobservable unknown (-1) cliff/void cells so optimistic
-            // global search never routes off arena edges or drop-offs, while never sealing
-            // known-free (0) corridors or tunnels.
-            auto & cell = out.data[static_cast<std::size_t>(iy) * static_cast<std::size_t>(gw) +
-              static_cast<std::size_t>(ix)];
-            if (cell < 0) {
-              cell = 100;
-            }
-          }
-        }
-      }
-      return out;
+      return stampFrontierTabooOnGrid(
+        *snapshot->global_grid, frontier_taboo_, apply_taboo, frontier_taboo_radius_m_,
+        start.pose.position, goal.pose.position);
     };
   const GridOccupancyPolicy optimistic_policy{obstacle_value_threshold_, false};
   const double start_to_goal_m = std::hypot(
@@ -402,35 +378,35 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
     nav_msgs::msg::Path candidate = remainingGuide(
       *global_route_->path, start, std::max(replan_start_params_.deviation_max_m, 1.0));
     if (candidate.poses.size() >= 2U) {
-      // Fast O(path_len) check directly against raw global_grid + taboo circles + local grid,
-      // avoiding a 480k-cell full-map EDT copy/recompute whenever the cached guide stays clear.
       bool blocked = false;
+      std::optional<geometry_msgs::msg::Point> blocked_pt;
       const auto & raw_g = *snapshot->global_grid;
+      const double half_width_floor =
+        0.5 * std::max(0.0, std::min(footprint_params_.length, footprint_params_.width));
+      const double cache_clr = std::min(
+        half_width_floor,
+        std::max(half_width_floor, global_route_->clearance - 1e-3));
       for (std::size_t i = 1U; i < candidate.poses.size() && !blocked; ++i) {
         const auto & p = candidate.poses[i].pose.position;
         int gx = 0, gy = 0;
         std::int8_t gval = -1;
         if (sampleOccupancyGridCell(raw_g, p.x, p.y, gval, &gx, &gy)) {
           if (gval >= obstacle_value_threshold_ ||
-            !hasGridClearance(raw_g, gx, gy, inscribed_footprint_radius_, optimistic_policy))
+            !hasGridClearance(raw_g, gx, gy, cache_clr, optimistic_policy))
           {
-            blocked = true;
-            break;
+            blocked = true; blocked_pt = p; break;
           }
         }
         for (const auto & te : frontier_taboo_) {
-          if (std::hypot(p.x - te.x, p.y - te.y) <= frontier_taboo_radius_m_ + 0.05 &&
-            gval < 0)
-          {
-            blocked = true;
-            break;
+          if (std::hypot(p.x - te.x, p.y - te.y) <= frontier_taboo_radius_m_ + 0.05 && gval < 0) {
+            blocked = true; blocked_pt = p; break;
           }
         }
         std::int8_t lval = -1;
         if (!blocked && sampleOccupancyGridCell(grid, p.x, p.y, lval) &&
           lval >= obstacle_value_threshold_)
         {
-          blocked = true;
+          blocked = true; blocked_pt = p;
         }
       }
       if (!blocked) {
@@ -439,6 +415,24 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
         reused_global_cache = true;
       } else if (!global_route_->known_only) {
         ++mapless_optimistic_obstructed_count_;
+        // Stamp taboo on repeated optimistic obstructions only when oscillating near the same
+        // zone without net displacement (never during normal forward exploration).
+        const bool oscillating_locally = !mapless_long_stall_origin_ ||
+          std::hypot(
+            start.pose.position.x - mapless_long_stall_origin_->x,
+            start.pose.position.y - mapless_long_stall_origin_->y) < 1.80;
+        if (mapless_optimistic_obstructed_count_ >= 3 && oscillating_locally &&
+          blocked_pt && frontier_taboo_.size() < 8U)
+        {
+          bool dup = false;
+          for (const auto & e : frontier_taboo_) {
+            if (std::hypot(e.x - blocked_pt->x, e.y - blocked_pt->y) < 0.85) {dup = true; break;}
+          }
+          if (!dup) {
+            frontier_taboo_.push_back(FrontierTabooEntry{blocked_pt->x, blocked_pt->y, now_steady});
+            ++frontier_taboo_version_;
+          }
+        }
       }
     }
   }
@@ -464,45 +458,31 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
     if (clearance_relaxation_enabled_ && global_floor + 1e-6 < preferred_search_clearance_) {
       global_ladder.push_back(global_floor);
     }
-    const auto runGlobalSearch = [&](double clr, double endpoint_min, bool known_only) {
+    const auto runGlobalSearch = [&](
+        double clr, double endpoint_min, bool known_only,
+        const geometry_msgs::msg::PoseStamped & search_goal) {
         GridSearchOptions opts;
         opts.clearance = clr;
         opts.endpoint_minimum = endpoint_min;
         opts.unknown_is_obstacle_override = known_only;
         opts.unknown_cost_multiplier = optimistic_global_unknown_cost_;
-        return graph_search_.plan(global_grid, start, goal, &global_blocked_sq, opts);
+        return graph_search_.plan(global_grid, start, search_goal, &global_blocked_sq, opts);
       };
     const auto knownPrefixArcLength = [&](const nav_msgs::msg::Path & path) {
-        double known_s = 0.0;
-        for (std::size_t i = 0; i < path.poses.size(); ++i) {
-          const auto & p = path.poses[i].pose.position;
-          if (i > 0U) {
-            const auto & prev = path.poses[i - 1U].pose.position;
-            known_s += std::hypot(p.x - prev.x, p.y - prev.y);
-          }
-          std::int8_t lv = -1;
-          const bool in_local = sampleOccupancyGridCell(grid, p.x, p.y, lv);
-          if (!in_local || lv < 0 || lv >= obstacle_value_threshold_) {
-            if (i > 0U) {
-              break;
-            }
-          }
-          if (known_s >= 5.5) {
-            break;
-          }
-        }
-        return known_s;
+        return computeKnownPrefixArcLength(path, grid, obstacle_value_threshold_);
       };
-    const auto selectGlobalLadder = [&](bool known_only) {
+    const auto selectGlobalLadder = [&](
+        bool known_only, const geometry_msgs::msg::PoseStamped & search_goal) {
         const double straight_dist = std::hypot(
-          goal.pose.position.x - start.pose.position.x,
-          goal.pose.position.y - start.pose.position.y);
+          search_goal.pose.position.x - start.pose.position.x,
+          search_goal.pose.position.y - start.pose.position.y);
         GridSearchResult best;
         double best_known = 0.0;
         for (std::size_t lvl = 0; lvl < global_ladder.size(); ++lvl) {
           const double ep_min = (lvl + 1U == global_ladder.size())
             ? std::min(global_floor, coarse_res + 0.01) : -1.0;
-          GridSearchResult attempt = runGlobalSearch(global_ladder[lvl], ep_min, known_only);
+          GridSearchResult attempt = runGlobalSearch(
+            global_ladder[lvl], ep_min, known_only, search_goal);
           if (!attempt.success) {
             if (!best.success) {
               best = std::move(attempt);
@@ -536,17 +516,24 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
             break;
           }
         }
-        if (known_only && clearance_relaxation_enabled_ &&
-          inscribed_footprint_radius_ + 1e-6 < global_floor &&
-          (!best.success || best.length > straight_dist * 1.50 + 2.0))
+        const double half_width_floor =
+          0.5 * std::max(0.0, std::min(footprint_params_.length, footprint_params_.width));
+        const double tight_clr = std::max(
+          half_width_floor, inscribed_footprint_radius_ - 0.5 * coarse_res);
+        if (clearance_relaxation_enabled_ &&
+          tight_clr + 1e-6 < global_floor &&
+          (!best.success || best.length > straight_dist * 1.35 + 1.0))
         {
-          // 5 cm grid 0.341 m needs >= 7 cells (0.35 m); 1 grazing pixel on a 0.795 m tunnel
-          // drops to 0.335 m. Allow known-free guide fallback to inscribed_footprint_radius_
-          // (min pass 0.316 m); local swept footprint still gates every executed meter.
-          const double ep_min = std::min(inscribed_footprint_radius_, coarse_res + 0.01);
-          GridSearchResult tight = runGlobalSearch(inscribed_footprint_radius_, ep_min, true);
+          // On a 5 cm axis-aligned tunnel, 0.3055 m still snaps to 7 cells (0.35 m), so 1
+          // quantized wall pixel (6 cells = 0.300 m, continuous clearance 0.325 m) falsely seals
+          // the corridor. Relax global guide to half_width_floor (0.2855 m -> allows 6 cells =
+          // 0.300 m, blocks <= 5 cells = 0.250 m); local swept footprint gates safety.
+          const double ep_min = std::min(tight_clr, coarse_res + 0.01);
+          GridSearchResult tight = runGlobalSearch(tight_clr, ep_min, known_only, search_goal);
           if (tight.success &&
-            (!best.success || tight.length * 1.15 + 1.5 < best.length))
+            (!best.success ||
+              (tight.clearance >= tight_clr - 0.015 &&
+                tight.length * 1.15 + 1.5 < best.length)))
           {
             best = std::move(tight);
           }
@@ -554,16 +541,17 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
         return best;
       };
     const auto g_begin = std::chrono::steady_clock::now();
-    // Try known-free global search first when goal is mapped; fall back to optimistic if unmapped.
+    // Try known-free global search first when goal is mapped; snap up to 2 cells on flicker.
     const double straight_dist = std::hypot(
       goal.pose.position.x - start.pose.position.x,
       goal.pose.position.y - start.pose.position.y);
-    std::int8_t goal_gval = -1;
-    if (sampleOccupancyGridCell(
-        global_grid, goal.pose.position.x, goal.pose.position.y, goal_gval) &&
-      goal_gval >= 0 && goal_gval < obstacle_value_threshold_)
+    geometry_msgs::msg::PoseStamped known_only_goal = goal;
+    std::string ko_diag = "goal_unmapped";
+    if (resolveMappedFreeGoalNearby(
+        global_grid, goal, obstacle_value_threshold_, known_only_goal))
     {
-      optimistic_result = selectGlobalLadder(true);
+      optimistic_result = selectGlobalLadder(true, known_only_goal);
+      ko_diag = optimistic_result.success ? "ok" : optimistic_result.reason;
     }
     bool route_is_known_only = optimistic_result.success;
     // Keep a verified known-free route once frontier taboo or >= 2 optimistic obstructions hit
@@ -572,13 +560,15 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
       (frontier_taboo_.empty() && mapless_optimistic_obstructed_count_ < 2 &&
         optimistic_result.length > straight_dist * 1.65 + 2.0))
     {
-      GridSearchResult opt_candidate = selectGlobalLadder(false);
+      GridSearchResult opt_candidate = selectGlobalLadder(false, goal);
       if (opt_candidate.success &&
         (!optimistic_result.success ||
-          opt_candidate.length * 1.80 + 3.0 < optimistic_result.length))
+          opt_candidate.length * 1.35 + 2.5 < optimistic_result.length))
       {
         optimistic_result = std::move(opt_candidate);
         route_is_known_only = false;
+      } else if (!optimistic_result.success) {
+        optimistic_result = std::move(opt_candidate);
       }
     }
     if (optimistic_result.success) {
@@ -599,8 +589,18 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
         cached_tabooed_global_grid_, optimistic_policy);
       cached_global_blocked_pub_seq_ = snapshot->publication_sequence;
       cached_global_blocked_taboo_version_ = frontier_taboo_version_;
-      optimistic_result = selectGlobalLadder(false);
       route_is_known_only = false;
+      if (resolveMappedFreeGoalNearby(
+          cached_tabooed_global_grid_, goal, obstacle_value_threshold_, known_only_goal))
+      {
+        optimistic_result = selectGlobalLadder(true, known_only_goal);
+        route_is_known_only = optimistic_result.success;
+        ko_diag = optimistic_result.success ? "ok" : optimistic_result.reason;
+      }
+      if (!optimistic_result.success) {
+        optimistic_result = selectGlobalLadder(false, goal);
+        route_is_known_only = false;
+      }
       if (optimistic_result.success) {
         global_clearance = optimistic_result.clearance;
         global_path = std::move(optimistic_result.path);
@@ -611,10 +611,10 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
     RCLCPP_INFO(
       get_logger(),
       "TRACE mapless_global_route goal=%llu publication=%llu cached=0 success=%d "
-      "known_only=%d opt_obs=%d points=%zu length=%.2f clearance=%.3f expanded=%d wall_ms=%.2f reason='%s'",
+      "known_only=%d ko_diag='%s' opt_obs=%d points=%zu length=%.2f clearance=%.3f expanded=%d wall_ms=%.2f reason='%s'",
       static_cast<unsigned long long>(goal_id),
       static_cast<unsigned long long>(snapshot->publication_sequence),
-      optimistic_result.success ? 1 : 0, route_is_known_only ? 1 : 0,
+      optimistic_result.success ? 1 : 0, route_is_known_only ? 1 : 0, ko_diag.c_str(),
       mapless_optimistic_obstructed_count_, global_path.poses.size(),
       optimistic_result.length, global_clearance, optimistic_result.expanded_nodes,
       g_ms, optimistic_result.reason.c_str());

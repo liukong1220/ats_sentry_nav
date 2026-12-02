@@ -366,6 +366,8 @@ private:
   std::optional<std::chrono::steady_clock::time_point>
       last_gimbal_status_signal_;
   std::optional<std::chrono::steady_clock::time_point> terminal_converged_since_;
+  std::optional<std::chrono::steady_clock::time_point> off_track_since_;
+  std::uint64_t off_track_command_sequence_{0};
   std::optional<std::uint64_t> localization_epoch_;
   std::uint8_t localization_status_{LocalizationStatus::STATE_UNINITIALIZED};
   geometry_msgs::msg::PoseStamped current_pose_;

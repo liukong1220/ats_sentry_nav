@@ -16,7 +16,7 @@ void MincoPlannerNode::planGoal(
     const InitialKinematicState * initial_state, double position_tolerance,
     const GoalUuid & goal_uuid, bool preserve_active_reference) {
   const auto plan_wall_begin = std::chrono::steady_clock::now();
-  const rclcpp::Time plan_begin_time = now();
+  rclcpp::Time plan_begin_time = now();
   bool keep_active_reference = false;
   // 无停车重规划时拷一份正在执行的已提交参考，用来取新参考的起点（附录 A.3）。
   std::optional<ActiveSafetyReference> committed_for_start;
@@ -134,44 +134,50 @@ void MincoPlannerNode::planGoal(
     return;
   }
 
-  // 无停车重规划的起点（调研报告附录 A.3）。请求里冻结的实测位姿在规划耗时内已落到车后面
-  // （domain 111 目标 69965bd0 第二条参考的起点落后车 0.26 m，车速 0.96 m/s），所以新参考
-  // 改从旧参考上"车的推进位置 + plan_lead"处取 p/v/a/yaw。车离旧参考 >= deviation_max、
-  // 定位 epoch 不同、旧参考已不在执行（含急停撤销）时仍用实测，行为与此前一致。
   ReplanStart replan_start;
   bool replan_frame_matches = true;
   double replan_elapsed_sec = 0.0;
-  const double measured_start_x = start.pose.position.x;
-  const double measured_start_y = start.pose.position.y;
-  if (committed_for_start) {
-    MeasuredStart measured;
-    measured.x = measured_start_x;
-    measured.y = measured_start_y;
-    measured.yaw = tf2::getYaw(start.pose.orientation);
-    if (seed_ptr) {
-      measured.vx = seed_ptr->velocity.x();
-      measured.vy = seed_ptr->velocity.y();
-    }
-    // 旧参考按当前 map->odom 修正后再和实测比较，两者才在同一栅格坐标系里。
-    const ReferenceTrajectory aligned = alignedToCurrentTf(*committed_for_start);
-    replan_frame_matches = aligned.header.frame_id == planning_grid.header.frame_id;
-    replan_elapsed_sec = std::max(0.0, (now() - rclcpp::Time(aligned.header.stamp)).seconds());
-    replan_start = selectReplanStart(
-      replan_frame_matches ? &aligned : nullptr, committed_for_start->localization_epoch,
-      localization_epoch, replan_elapsed_sec, measured, replan_start_params_);
-    if (replan_start.source == ReplanStartSource::kCommitted) {
-      start.pose.position.x = replan_start.x;
-      start.pose.position.y = replan_start.y;
-      start.pose.orientation.x = 0.0;
-      start.pose.orientation.y = 0.0;
-      start.pose.orientation.z = std::sin(replan_start.yaw * 0.5);
-      start.pose.orientation.w = std::cos(replan_start.yaw * 0.5);
-      frozen_seed.valid = true;
-      frozen_seed.velocity = Eigen::Vector2d(replan_start.vx, replan_start.vy);
-      frozen_seed.acceleration = Eigen::Vector2d(replan_start.ax, replan_start.ay);
-      seed_ptr = &frozen_seed;
-    }
-  }
+  double measured_start_x = start.pose.position.x;
+  double measured_start_y = start.pose.position.y;
+  const InitialKinematicState orig_seed = frozen_seed;
+  const bool orig_seed_valid = (seed_ptr != nullptr);
+  const auto applyCommittedStart = [&](const geometry_msgs::msg::PoseStamped & base_pose) {
+      plan_begin_time = now();
+      measured_start_x = base_pose.pose.position.x;
+      measured_start_y = base_pose.pose.position.y;
+      MeasuredStart measured;
+      measured.x = measured_start_x;
+      measured.y = measured_start_y;
+      measured.yaw = tf2::getYaw(base_pose.pose.orientation);
+      if (orig_seed_valid) {
+        measured.vx = orig_seed.velocity.x();
+        measured.vy = orig_seed.velocity.y();
+      }
+      const ReferenceTrajectory aligned = alignedToCurrentTf(*committed_for_start);
+      replan_frame_matches = aligned.header.frame_id == planning_grid.header.frame_id;
+      replan_elapsed_sec =
+        std::max(0.0, (plan_begin_time - rclcpp::Time(aligned.header.stamp)).seconds());
+      replan_start = selectReplanStart(
+        replan_frame_matches ? &aligned : nullptr, committed_for_start->localization_epoch,
+        localization_epoch, replan_elapsed_sec, measured, replan_start_params_);
+      if (replan_start.source == ReplanStartSource::kCommitted) {
+        start.pose.position.x = replan_start.x;
+        start.pose.position.y = replan_start.y;
+        start.pose.orientation.x = 0.0;
+        start.pose.orientation.y = 0.0;
+        start.pose.orientation.z = std::sin(replan_start.yaw * 0.5);
+        start.pose.orientation.w = std::cos(replan_start.yaw * 0.5);
+        frozen_seed.valid = true;
+        frozen_seed.velocity = Eigen::Vector2d(replan_start.vx, replan_start.vy);
+        frozen_seed.acceleration = Eigen::Vector2d(replan_start.ax, replan_start.ay);
+        seed_ptr = &frozen_seed;
+      } else {
+        start = base_pose;
+        frozen_seed = orig_seed;
+        seed_ptr = orig_seed_valid ? &frozen_seed : nullptr;
+      }
+    };
+  if (committed_for_start) {applyCommittedStart(start);}
   // Cold-start plans (no active trajectory being preserved) run while emergency_stop
   // holds zero command. Measured Point-LIO twist at standstill carries 0.03-0.20 m/s
   // IMU jitter; seeding that sideways noise as an exact MINCO head_state velocity
@@ -200,14 +206,7 @@ void MincoPlannerNode::planGoal(
   }
   goal = goal_in_grid;
 
-  // 目标位姿准入。action 的成功判据是一个容差域，而不是一个点：目标点足迹与栅格墙面
-  // 重叠几毫米时，容差域内往往仍有大量完全可行的位姿。此前规划器只认那个点，于是提交门
-  // 正确拒绝每一条轨迹，goal manager 反复重试直到预算耗尽（domain 175 目标 8 实测：
-  // 车已停在目标 0.16 m 处，只差一个可行的终点标注）。这里在容差域内挑一个可行终点，
-  // 候选过的是与提交门完全相同的足迹判定，偏移严格小于容差，所以 SUCCEEDED 依然由原目标
-  // 的判据给出，不是靠放宽判据换来的。找不到可行位姿时保持原目标不变，走既有失败路径。
-  // 终点净空放宽档只有在目标位姿确实过了矩形足迹门禁时才允许启用;准入关闭时
-  // 保持 false,行为与今天完全一致。
+  // 目标位姿准入：在成功容差内挑一个过零冲突足迹门的可行位姿，找不到时保持原目标不变。
   bool goal_pose_footprint_verified = false;
   auto admission_params = goal_pose_admission_params_;
   if (position_tolerance > 0.0) {
@@ -252,9 +251,39 @@ void MincoPlannerNode::planGoal(
   nav_msgs::msg::Path global_guide_path;
   std::optional<geometry_msgs::msg::PoseStamped> mapless_local_anchor;
   const auto search_wall_begin = std::chrono::steady_clock::now();
-  const GridSearchResult search_result = planRoute(
+  GridSearchResult search_result = planRoute(
     map_snapshot, start, goal, goal_uuid, goal_id, localization_epoch,
     goal_pose_footprint_verified, used_clearance, &global_guide_path, &mapless_local_anchor);
+  // Global mapless A* can take 50-300 ms; refresh hot-swap start against live TF & cached guide.
+  if (committed_for_start && replan_start.source == ReplanStartSource::kCommitted &&
+    (search_result.success || search_result.partial) &&
+    (now() - plan_begin_time).seconds() > 0.04)
+  {
+    geometry_msgs::msg::PoseStamped live_start;
+    if (resolveStartPose(planning_grid, nullptr, live_start)) {
+      const auto prev_t = plan_begin_time;
+      const auto prev_s = start; const auto prev_rs = replan_start;
+      const auto prev_f = frozen_seed; const auto * prev_sp = seed_ptr;
+      const double prev_mx = measured_start_x, prev_my = measured_start_y, prev_el = replan_elapsed_sec;
+      applyCommittedStart(live_start);
+      double ref_clr = preferred_search_clearance_;
+      nav_msgs::msg::Path ref_global;
+      std::optional<geometry_msgs::msg::PoseStamped> ref_anchor;
+      GridSearchResult ref_res = planRoute(
+        map_snapshot, start, goal, goal_uuid, goal_id, localization_epoch,
+        goal_pose_footprint_verified, ref_clr, &ref_global, &ref_anchor);
+      if (ref_res.success || ref_res.partial) {
+        search_result = std::move(ref_res);
+        used_clearance = ref_clr;
+        global_guide_path = std::move(ref_global);
+        mapless_local_anchor = std::move(ref_anchor);
+      } else {
+        plan_begin_time = prev_t; start = prev_s; replan_start = prev_rs;
+        frozen_seed = prev_f; seed_ptr = prev_sp;
+        measured_start_x = prev_mx; measured_start_y = prev_my; replan_elapsed_sec = prev_el;
+      }
+    }
+  }
   const double search_wall_ms = std::chrono::duration<double, std::milli>(
     std::chrono::steady_clock::now() - search_wall_begin).count();
   if (!search_result.success && !search_result.partial) {
@@ -270,6 +299,15 @@ void MincoPlannerNode::planGoal(
       static_cast<unsigned long long>(plan_request_sequence));
     const std::uint8_t failure_reason =
       classifyGraphSearchFailure(search_result.reason, search_result.expanded_nodes);
+    if (keep_active_reference &&
+      (failure_reason == ats_navigation_interfaces::msg::PlannerStatus::FAILURE_NO_PATH ||
+      search_result.reason.find("goal is occupied") != std::string::npos))
+    {
+      // 远端已冲突的旧参考在当前快照上已确认无路或终点被占，继续执行只会贴近障碍蠕行，
+      // 直到运行期窗口才急停；撤销后按普通失败立即停车。
+      std::lock_guard<std::mutex> lock(map_mutex_);
+      active_safety_reference_.reset();
+    }
     fail(failure_reason, map_snapshot->generation);
     return;
   }
@@ -893,11 +931,7 @@ void MincoPlannerNode::planGoal(
         get_logger(), *get_clock(), log_throttle_ms_, "【MINCO拒绝】安全校验失败，未发布不安全轨迹。");
     } else {
       const CollisionSample & first_collision = safety.collisions.front();
-      // 只报冲突数和一个 footprint 采样坐标无法区分三种完全不同的失败:车此刻就压在
-      // 障碍上、轨迹先走一段再撞墙、以及轨迹整条贴着障碍蹭行。这三种的修复位置分别在
-      // 逃逸放行、图搜索净空和栅格量化一致性上,所以这里把判据本身打全:冲突的离散/
-      // 扫掠构成、首末冲突下标、首个冲突点的轨迹中心位姿(注意 first_collision 的坐标
-      // 是矩形上的采样点,不是中心),以及逃逸判据为什么没有放行。
+      // 打印离散/扫掠构成、首末冲突下标与逃逸判据，区分压障、远端撞墙与贴墙蹭行。
       std::size_t discrete_collisions = 0;
       std::size_t swept_collisions = 0;
       std::size_t last_collision_index = 0;
@@ -930,12 +964,7 @@ void MincoPlannerNode::planGoal(
         escape_decision.head_offset_m, escape_decision.prefix_end,
         escape_decision.candidate_prefix_end,
         escape_decision.prefix_length_m, escape_decision.prefix_yaw_sweep_rad);
-      // 上面的数字只说明整条轨迹都不安全,不说明是哪
-      // 一层把格子打成了障碍。静态层已离线排除:停车位
-      // 姿到最近静态占据格心约 0.61 m,大于 0.4187 m 的
-      // 全 yaw 半径。所以必须把实际栅格打出来,否则无法
-      // 区分 ROG 投影、terrain 硬障碍与 slope 障碍。两个
-      // 窗口分别覆盖轨迹起点和首个冲突点。
+      // 输出起点与首个冲突点周围 ±0.6 m 实际栅格窗口以定位障碍来源层。
       RCLCPP_ERROR_THROTTLE(
         get_logger(), *get_clock(), log_throttle_ms_, "【拒绝栅格窗口】起点：%s",
         describeGridWindow(

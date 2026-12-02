@@ -290,25 +290,44 @@ void AtsGoalManagerNode::onPlannerStatus(const PlannerStatus::SharedPtr message)
       return;
     }
     // 无停车重规划的替换请求失败（规划器以 ACCEPTED 报告，旧参考仍受守护）：
-    // 清除替换标记并记录冷却时间，避免高频失败死循环。
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (active_goal_ && active_goal_->replacement_pending &&
-        active_goal_->id == message->goal_id &&
-        active_goal_->localization_epoch == message->localization_epoch &&
-        active_goal_->expected_plan_request_sequence == message->plan_request_sequence) {
-      active_goal_->replacement_pending = false;
-      const auto failed_at = std::chrono::steady_clock::now();
-      if (active_goal_->pending_replan_reason == ReplanTriggerReason::kRollingReplan) {
-        active_goal_->last_rolling_replan_fail_time = failed_at;
-      } else {
-        active_goal_->last_non_urgent_replan_time = failed_at;
+    // 若触发原因为远端障碍冲突（当前参考前视窗外已存在确认足迹碰撞）且无停车替换失败
+    // （例如需高速 180° 折返被热替换反向门禁拒绝），不得继续沿碰撞轨迹高速逼近障碍，
+    // 立即挂起急停并从静止重规划；滚动推进与目标微调失败则仅清标记加冷却。
+    bool suspend_far_obstacle_goal = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (active_goal_ && active_goal_->replacement_pending &&
+          active_goal_->id == message->goal_id &&
+          active_goal_->localization_epoch == message->localization_epoch &&
+          active_goal_->expected_plan_request_sequence == message->plan_request_sequence) {
+        active_goal_->replacement_pending = false;
+        const auto failed_at = std::chrono::steady_clock::now();
+        if (active_goal_->pending_replan_reason == ReplanTriggerReason::kFarObstacleConflict) {
+          suspend_far_obstacle_goal = true;
+          RCLCPP_WARN(
+            get_logger(),
+            "【无停车重规划失败-安全制动】目标=%llu 请求=%llu 原因=%u（远端障碍冲突替换失败），"
+            "立即急停制动并从静止重规划，避免高速沿旧冲突轨迹逼近障碍。",
+            static_cast<unsigned long long>(message->goal_id),
+            static_cast<unsigned long long>(message->plan_request_sequence),
+            static_cast<unsigned>(message->failure_reason));
+        } else {
+          if (active_goal_->pending_replan_reason == ReplanTriggerReason::kRollingReplan) {
+            active_goal_->last_rolling_replan_fail_time = failed_at;
+          } else {
+            active_goal_->last_non_urgent_replan_time = failed_at;
+          }
+          RCLCPP_WARN(
+            get_logger(),
+            "【无停车重规划失败】目标=%llu 请求=%llu 原因=%u，继续执行当前参考。",
+            static_cast<unsigned long long>(message->goal_id),
+            static_cast<unsigned long long>(message->plan_request_sequence),
+            static_cast<unsigned>(message->failure_reason));
+        }
       }
-      RCLCPP_WARN(
-        get_logger(),
-        "【无停车重规划失败】目标=%llu 请求=%llu 原因=%u，继续执行当前参考。",
-        static_cast<unsigned long long>(message->goal_id),
-        static_cast<unsigned long long>(message->plan_request_sequence),
-        static_cast<unsigned>(message->failure_reason));
+    }
+    if (suspend_far_obstacle_goal) {
+      suspendActiveGoal("far_obstacle_replan_rejected", message->goal_id);
     }
     return;
   }

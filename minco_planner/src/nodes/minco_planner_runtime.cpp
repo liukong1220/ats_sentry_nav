@@ -152,6 +152,7 @@ void MincoPlannerNode::ingestMapSnapshot(
       return;
     }
     const bool replaces_existing_snapshot = latest_map_snapshot_ != nullptr;
+    const bool had_active_reference = active_safety_reference_.has_value();
     retained_identical_snapshot =
       replaces_existing_snapshot && snapshot->hasSameSafetyContent(*latest_map_snapshot_);
     if (retained_identical_snapshot) {
@@ -209,9 +210,18 @@ void MincoPlannerNode::ingestMapSnapshot(
         // old reference cannot execute even though the source heartbeat stays
         // healthy; a fresh plan must bind this exact local generation.
         safety_state_.invalidatePlanForNewMap(snapshot->generation);
-        invalidatePlannerStatusLocked(
-          ats_navigation_interfaces::msg::PlannerStatus::FAILURE_SNAPSHOT_CHANGED,
-          snapshot->generation);
+        // 无执行参考的在途冷启动请求（STATE_ACCEPTED）由其自身的提交门判定快照变化；
+        // 此处抢先改写为 SNAPSHOT_CHANGED 会让该请求在旧快照上的确定性结果
+        // （如 NO_PATH）因 generation 回退被丢弃。急停仍由上方 invalidatePlanForNewMap 保持。
+        const bool cold_request_in_flight = !had_active_reference &&
+          planner_status_state_.latest &&
+          planner_status_state_.latest->state ==
+            ats_navigation_interfaces::msg::PlannerStatus::STATE_ACCEPTED;
+        if (!cold_request_in_flight) {
+          invalidatePlannerStatusLocked(
+            ats_navigation_interfaces::msg::PlannerStatus::FAILURE_SNAPSHOT_CHANGED,
+            snapshot->generation);
+        }
       }
       if (map_ready_topic_.empty()) {
         safety_state_.map_ready = true;

@@ -31,6 +31,7 @@ void AtsGoalManagerNode::onTick() {
   std::optional<std::string> progress_failure;
   std::optional<std::uint64_t> progress_suspend_goal_id;
   std::uint64_t progress_suspend_after_publication = 0;
+  std::optional<std::uint64_t> off_track_suspend_goal_id;
   std::optional<std::uint64_t> gimbal_recovery_goal_id;
   double distance = std::numeric_limits<double>::infinity();
   std::uint64_t dispatch_epoch = 0;
@@ -315,6 +316,46 @@ void AtsGoalManagerNode::onTick() {
             }
           }
         }
+        // 脱轨保护：若实际位姿持续偏离已提交参考超过 0.65 m（>= 0.25 s），停止并从实测位姿重规划，
+        // 避免 MPC 从大横向偏差处盲目横切障碍物或台阶边缘追回参考。
+        if (active_execution_command_ && !fail_stop_ && !active_goal_->replacement_pending &&
+          !reached && has_current_planning_pose_ &&
+          active_execution_command_->reference.header.frame_id ==
+            current_planning_pose_.header.frame_id &&
+          !active_execution_command_->reference.poses.empty())
+        {
+          double min_dist_sq = std::numeric_limits<double>::infinity();
+          const double rx = current_planning_pose_.pose.position.x;
+          const double ry = current_planning_pose_.pose.position.y;
+          for (const auto & rp : active_execution_command_->reference.poses) {
+            const double dx = rp.pose.position.x - rx;
+            const double dy = rp.pose.position.y - ry;
+            min_dist_sq = std::min(min_dist_sq, dx * dx + dy * dy);
+          }
+          constexpr double kOffTrackThresholdM = 0.65;
+          if (min_dist_sq > kOffTrackThresholdM * kOffTrackThresholdM) {
+            const auto off_now = std::chrono::steady_clock::now();
+            if (!off_track_since_ ||
+              off_track_command_sequence_ != active_execution_command_->command_sequence)
+            {
+              off_track_since_ = off_now;
+              off_track_command_sequence_ = active_execution_command_->command_sequence;
+            } else if (off_now - *off_track_since_ >= std::chrono::milliseconds(250)) {
+              RCLCPP_WARN(
+                get_logger(),
+                "【脱轨保护】目标=%llu 位姿 (%.3f, %.3f) 偏离已提交参考 %.3f m (> %.2f m 持续 >= 0.25 s)，急停并从实测位姿重规划。",
+                static_cast<unsigned long long>(active_goal_->id),
+                rx, ry, std::sqrt(min_dist_sq), kOffTrackThresholdM);
+              active_goal_->recovering = true;
+              off_track_suspend_goal_id = active_goal_->id;
+              off_track_since_.reset();
+            }
+          } else {
+            off_track_since_.reset();
+          }
+        } else {
+          off_track_since_.reset();
+        }
         if (pose_converged || in_progress_hold) {
           // 目标圈内没有"推进"可言，但也不是停滞：刷新停滞计时。看门狗只在圈外被调用，
           // 不刷新的话，车停在圈内、定位抖动让距离短暂越过圈沿时，会拿陈旧计时当场判停滞，
@@ -521,7 +562,9 @@ void AtsGoalManagerNode::onTick() {
       suspendActiveGoal("tick_dispatch_failed", snapshot->id, snapshot->waiting_since);
     }
   }
-  if (endpoint_retarget && !progress_replan && !progress_suspend_goal_id && !gimbal_recovery_goal_id) {
+  if (endpoint_retarget && !progress_replan && !progress_suspend_goal_id &&
+    !off_track_suspend_goal_id && !gimbal_recovery_goal_id)
+  {
     onReplanAdvised(*endpoint_retarget, endpoint_retarget_info);
   }
   if (progress_replan) {
@@ -543,6 +586,11 @@ void AtsGoalManagerNode::onTick() {
   }
   if (gimbal_recovery_goal_id && !progress_replan) {
     suspendActiveGoal("tick_gimbal_recovery", *gimbal_recovery_goal_id);
+  }
+  if (off_track_suspend_goal_id && !progress_replan && !gimbal_recovery_goal_id &&
+    !progress_suspend_goal_id)
+  {
+    suspendActiveGoal("off_track_replan", *off_track_suspend_goal_id);
   }
   if (progress_suspend_goal_id && !progress_replan && !gimbal_recovery_goal_id) {
     suspendActiveGoal(
