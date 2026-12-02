@@ -216,12 +216,14 @@ OdomLayerFrameStats integrateOdomLayerFrame(
   // A nonfinite sensor has no rays, so it must not enter voxel indexing.
   RayFrameMask mask(valid, sensor_valid ? sensor : Point{}, r);
   RayFrameMask cloud_mask(valid, sensor_valid ? sensor : Point{}, c.cloud_resolution);
-  for (const auto & k : layer.rayClearCandidates(stamp)) {cloud_mask.addCandidate(k);}
+  const auto ray_candidates = layer.rayClearCandidates(stamp);
+  const bool has_cloud_candidates = !ray_candidates.empty();
+  for (const auto & k : ray_candidates) {cloud_mask.addCandidate(k);}
   const auto prepared = std::chrono::steady_clock::now();
   if (sensor_valid) {
     for (const auto & p : mask.uniqueEndpoints()) {
       const auto clear_cloud = [&](const Key & k) {
-          if (!cloud_mask.candidate(k)) {return;}
+          if (!has_cloud_candidates || !cloud_mask.candidate(k)) {return;}
           const Point center{(k[0] + 0.5) * c.cloud_resolution,
             (k[1] + 0.5) * c.cloud_resolution, (k[2] + 0.5) * c.cloud_resolution};
           layer.clearCloudVoxelAlongRay(center, sensor, p, stamp);
@@ -233,7 +235,7 @@ OdomLayerFrameStats integrateOdomLayerFrame(
         const int x = static_cast<int>(std::floor((actual[0] - c.origin_x) / c.resolution));
         const int y = static_cast<int>(std::floor((actual[1] - c.origin_y) / c.resolution));
         if (!layer.validCell(x, y)) {return;}
-        if (r == c.cloud_resolution) {clear_cloud(k);}
+        if (has_cloud_candidates && r == c.cloud_resolution) {clear_cloud(k);}
         const auto i = layer.index(x, y);
          if (!(flags[i] & 16U)) {
           if (!(flags[i] & 1U)) {
@@ -250,8 +252,12 @@ OdomLayerFrameStats integrateOdomLayerFrame(
             touch(i);
           }
         }
-        const Point center{(k[0] + 0.5) * r, (k[1] + 0.5) * r, (k[2] + 0.5) * r};
         if (!mask.canClear(k)) {return;}
+        if (columns.columnEmpty(x, y)) {
+          mask.markCleared(k);
+          return;
+        }
+        const Point center{(k[0] + 0.5) * r, (k[1] + 0.5) * r, (k[2] + 0.5) * r};
         bool protected_voxel = false;
         const bool support_changed = columns.clearVoxel(center, actual, &protected_voxel);
         if (!protected_voxel) {mask.markCleared(k);}
@@ -269,7 +275,7 @@ OdomLayerFrameStats integrateOdomLayerFrame(
          }
         };
       ray(sensor, p, r, clear_column);
-      if (r != c.cloud_resolution) {
+      if (has_cloud_candidates && r != c.cloud_resolution) {
         // Different voxel resolutions require their own boundary traversal;
         // a fine voxel centre can lie in a different coarse voxel than the ray.
         ray(sensor, p, c.cloud_resolution, [&](const Key & k, const Point &) {clear_cloud(k);});
@@ -277,7 +283,39 @@ OdomLayerFrameStats integrateOdomLayerFrame(
     }
   }
   const auto rays_done = std::chrono::steady_clock::now();
-  columns.observe(valid, robot_ground);
+  // Protect already-verified tunnel_free / footprint-traversed free cells from long-range
+  // (> 4.0 m) grazing pitch lever-arm noise (e.g. 0.003 rad * 7 m = 21 mm) in the upper
+  // near-ceiling band (> robot_height - 0.055 m). Lower-body obstacles (<= 0.187 m above
+  // ground) and all close-range scans (<= 4.0 m) remain completely unfiltered.
+  std::vector<Point> column_points;
+  column_points.reserve(valid.size());
+  const double upper_band_rel_z = gc.robot_height - 0.055;
+  constexpr double kDistantCeilingRangeSq = 4.0 * 4.0;
+  for (const auto & p : valid) {
+    if (sensor_valid) {
+      const int x = static_cast<int>(std::floor((p[0] - c.origin_x) / c.resolution));
+      const int y = static_cast<int>(std::floor((p[1] - c.origin_y) / c.resolution));
+      if (layer.validCell(x, y)) {
+        const auto * lc = layer.cell(x, y);
+        const bool verified_clear = lc != nullptr &&
+          (lc->state == OdomCellState::kTunnelFree ||
+          (lc->state == OdomCellState::kFree && lc->footprint_traversed));
+        if (verified_clear) {
+          const double dxy_sq =
+            (p[0] - sensor[0]) * (p[0] - sensor[0]) +
+            (p[1] - sensor[1]) * (p[1] - sensor[1]);
+          if (dxy_sq > kDistantCeilingRangeSq) {
+            const auto g = columns.ground(x, y);
+            if (g.has_value() && p[2] > *g + upper_band_rel_z) {
+              continue;
+            }
+          }
+        }
+      }
+    }
+    column_points.push_back(p);
+  }
+  columns.observe(column_points, robot_ground);
   const int shadow_r = std::max(
     2, std::min(5, static_cast<int>(std::lround(0.25 / c.resolution))));
   for (const auto gi : columns.lastUpdatedGroundIndices()) {
@@ -300,7 +338,7 @@ OdomLayerFrameStats integrateOdomLayerFrame(
   }
   const auto ground_done = std::chrono::steady_clock::now();
   std::vector<Point> boundary_back_points;
-  for (const auto & p : valid) {
+  for (const auto & p : column_points) {
     const int x = static_cast<int>(std::floor((p[0] - c.origin_x) / c.resolution));
     const int y = static_cast<int>(std::floor((p[1] - c.origin_y) / c.resolution));
     if (!layer.validCell(x, y)) {
@@ -359,11 +397,10 @@ OdomLayerFrameStats integrateOdomLayerFrame(
   }
   for (const auto i : touched) {
     const int x = static_cast<int>(i % c.width), y = static_cast<int>(i / c.width);
-    const auto state = columns.state(x, y);
+    const auto eval = columns.evaluateCell(x, y);
+    const auto state = eval.state;
     if (!(flags[i] & 16U)) {
-      if (state == ColumnState::kOccupied &&
-        (columns.isDropOffStep(x, y) || columns.isRoughBump(x, y)))
-      {
+      if (state == ColumnState::kOccupied && eval.step_or_bump) {
         layer.observeHit(x, y, stamp, frame_dt);
       } else if (state == ColumnState::kTunnelFree) {
         stats.ray_cleared_cells += layer.observeTunnelFree(x, y, stamp, frame_dt) ? 1U : 0U;
@@ -374,7 +411,7 @@ OdomLayerFrameStats integrateOdomLayerFrame(
       continue;
     }
     if (state == ColumnState::kOccupied) {
-      if ((flags[i] & 4U) || columns.isDropOffStep(x, y) || columns.isRoughBump(x, y)) {
+      if ((flags[i] & 4U) || eval.step_or_bump) {
         layer.observeHit(x, y, stamp, frame_dt);
       } else {
         layer.invalidateFree(x, y, stamp);

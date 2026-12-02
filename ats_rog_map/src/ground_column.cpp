@@ -127,6 +127,7 @@ bool GroundColumnGrid::extendExtent(
     target.z_sum += source.z_sum;
     target.count += source.count;
   }
+  if (source.last_frame > target.last_frame) {target.last_frame = source.last_frame;}
   return changed;
 }
 
@@ -151,9 +152,15 @@ void GroundColumnGrid::observe(
   const std::vector<std::array<double, 3>> & points,
   const std::array<double, 3> & robot_ground)
 {
+  constexpr std::uint32_t kDriftStaleFrames = 150U;
+  ++frame_counter_;
+  const auto is_stale_frame = [&](std::uint32_t lf) -> bool {
+      return frame_counter_ >= lf + kDriftStaleFrames;
+    };
   raw_state_cache_.clear();
   last_updated_ground_indices_.clear();
   bool any_ground_changed = false;
+  bool any_overhead_changed = false;
   std::vector<std::size_t> observed_cells;
   observed_cells.reserve(std::min(points.size(), columns_.size()));
   for (const auto & p : points) {
@@ -169,12 +176,28 @@ void GroundColumnGrid::observe(
       4 * ((p[0] - origin_x_) / resolution_ - x)), 0, 3);
     const int py = std::clamp(static_cast<int>(
       4 * ((p[1] - origin_y_) / resolution_ - y)), 0, 3);
-    const ReturnExtent extent{p, p, {p[0], p[1], p[0], p[1]}, p[2], 1U};
+    const ReturnExtent extent{p, p, {p[0], p[1], p[0], p[1]}, p[2], 1U, frame_counter_};
     const VoxelReturns observed{extent, {{py * 4 + px, extent}}};
     const auto inserted = column.emplace(bin, observed);
-    if (!inserted.second) {extendReturns(inserted.first->second, observed);}
-    if (!overhead_before && hasOverhead(x, y)) {
+    bool col_changed = inserted.second;
+    if (!inserted.second) {
+      auto & existing = inserted.first->second;
+      const bool stale_drifted_floor = is_stale_frame(existing.last_frame) &&
+        std::abs(p[2] - existing.meanZ()) > 0.025 &&
+        (!ground_[i] || p[2] <= ground_[i]->low[2] + config_.surface_max + 0.025);
+      if (stale_drifted_floor) {
+        existing = observed;
+        col_changed = true;
+      } else {
+        col_changed = extendReturns(existing, observed);
+      }
+    }
+    const bool overhead_after = hasOverhead(x, y);
+    if (!overhead_before && overhead_after) {
       support_planes_.erase(i);
+    }
+    if (col_changed && (overhead_before || overhead_after)) {
+      any_overhead_changed = true;
     }
     markFrameTouched(i);
     if (!observed_scratch_[i]) {
@@ -311,6 +334,42 @@ void GroundColumnGrid::observe(
       }
       return pruned;
     };
+  const auto ground_anchor_stale = [&](std::size_t i) -> bool {
+      if (!ground_[i]) {return false;}
+      if (is_stale_frame(ground_[i]->last_frame)) {return true;}
+      const int abin = static_cast<int>(
+        std::floor(ground_[i]->low[2] / config_.voxel_resolution));
+      const auto it = columns_[i].find(abin);
+      return it == columns_[i].end() || is_stale_frame(it->second.last_frame);
+    };
+  // Surgically prune only stale drifted copies of old_ground (strictly below curb height
+  // relative to active_floor) and stale old-ceiling bins shifted into the robot body band.
+  const auto prune_stale_drifted_bins = [&](
+      std::size_t i, const VoxelReturns & old_ground, const VoxelReturns & active_floor) -> bool {
+      auto & col = columns_[i];
+      bool pruned = false;
+      const double old_ceiling_min = old_ground.low[2] + config_.robot_height - 0.02;
+      const double new_body_min = active_floor.low[2] + config_.surface_max;
+      const double new_body_max = active_floor.low[2] + config_.robot_height + 0.05;
+      const bool allow_old_floor_prune =
+        old_ground.low[2] < active_floor.low[2] + config_.surface_max - 1e-9;
+      for (auto it = col.begin(); it != col.end(); ) {
+        const auto & v = it->second;
+        if (!is_stale_frame(v.last_frame)) {++it; continue;}
+        const bool is_old_floor_copy = allow_old_floor_prune &&
+          v.low[2] >= old_ground.low[2] - 0.025 && v.high[2] <= old_ground.high[2] + 0.025 &&
+          std::abs(v.low[2] - active_floor.low[2]) > 0.015;
+        const bool is_drifted_old_ceiling =
+          v.low[2] >= old_ceiling_min && v.low[2] >= new_body_min && v.low[2] <= new_body_max;
+        if (is_old_floor_copy || is_drifted_old_ceiling) {
+          it = col.erase(it);
+          pruned = true;
+        } else {
+          ++it;
+        }
+      }
+      return pruned;
+    };
   // Seed nearby returns inside ground_seed_radius around robot_ground.
   if (have_robot_ground)
   {
@@ -325,8 +384,10 @@ void GroundColumnGrid::observe(
       for (int x = x0; x <= x1; ++x) {
         const auto i = index(x, y);
         if (columns_[i].empty()) {continue;}
+        const bool stale_drift_reseed = ground_[i] && ground_anchor_stale(i) &&
+          std::abs(ground_[i]->low[2] - robot_ground[2]) > 0.025;
         const bool need_reseed = !ground_[i] ||
-          std::abs(ground_[i]->low[2] - robot_ground[2]) > 0.08;
+          std::abs(ground_[i]->low[2] - robot_ground[2]) > 0.08 || stale_drift_reseed;
         if (!need_reseed) {
           if (ground_[i] && prune_underside_bins(i, *ground_[i])) {
             markFrameTouched(i);
@@ -338,10 +399,16 @@ void GroundColumnGrid::observe(
           origin_y_ + (y + 0.5) * resolution_ - robot_ground[1]);
         if (distance > config_.ground_seed_radius) {continue;}
         const auto * candidate = find_matching_bin(columns_[i], robot_ground, true);
-        if (candidate != nullptr)
+        if (candidate != nullptr &&
+          (!stale_drift_reseed ||
+            (!is_stale_frame(candidate->last_frame) &&
+              std::abs(candidate->low[2] - robot_ground[2]) + 0.015 <
+              std::abs(ground_[i]->low[2] - robot_ground[2]))))
         {
           const VoxelReturns seeded = *candidate;
+          const auto prev_ground = ground_[i];
           prune_underside_bins(i, seeded);
+          if (prev_ground) {prune_stale_drifted_bins(i, *prev_ground, seeded);}
           ground_[i] = seeded;
           invalidateSupportPlanes3x3(x, y);
           any_ground_changed = true;
@@ -413,10 +480,23 @@ void GroundColumnGrid::observe(
         }
       }
       merge_support_band(i);
+      const int x = static_cast<int>(i % static_cast<std::size_t>(width_));
+      const int y = static_cast<int>(i / static_cast<std::size_t>(width_));
       if (!has_obstacle_above(columns_[i], *ground_[i])) {
-        const int x = static_cast<int>(i % static_cast<std::size_t>(width_));
-        const int y = static_cast<int>(i / static_cast<std::size_t>(width_));
         enqueue(x, y);
+      }
+      if (ground_anchor_stale(i)) {
+        for (int dy = -1; dy <= 1; ++dy) {
+          for (int dx = -1; dx <= 1; ++dx) {
+            if ((dx == 0 && dy == 0) || !valid(x + dx, y + dy)) {continue;}
+            const auto nb = index(x + dx, y + dy);
+            if (ground_[nb] && !ground_anchor_stale(nb) &&
+              !has_obstacle_above(columns_[nb], *ground_[nb]))
+            {
+              enqueue(x + dx, y + dy);
+            }
+          }
+        }
       }
     } else {
       seed_from_neighbors(i);
@@ -429,7 +509,9 @@ void GroundColumnGrid::observe(
   while (!queue.empty()) {
     const auto [x, y] = queue.front();
     queue.pop();
-    const auto & support = ground_[index(x, y)]->low;
+    const auto parent_idx = index(x, y);
+    const auto & support = ground_[parent_idx]->low;
+    const bool parent_fresh = !ground_anchor_stale(parent_idx);
     for (int dy = -1; dy <= 1; ++dy) {
       for (int dx = -1; dx <= 1; ++dx) {
         if ((dx == 0 && dy == 0) || !valid(x + dx, y + dy)) {continue;}
@@ -440,6 +522,7 @@ void GroundColumnGrid::observe(
           // column (> surface_max away from ground_[i], e.g. hollow-deck underside OR a 2-level
           // overpass where ground_[i] is on the other deck), switch ground_[i] to the level
           // closest to the robot's current elevation and invalidate stale cached support planes.
+          bool switched_ground = false;
           if (have_robot_ground && std::abs(ground_[i]->low[2] - support[2]) > config_.surface_max) {
             const auto * matched = find_matching_bin(columns_[i], support, false);
             if (matched != nullptr &&
@@ -447,9 +530,35 @@ void GroundColumnGrid::observe(
               std::abs(ground_[i]->low[2] - robot_ground[2]))
             {
               const VoxelReturns switched = *matched;
-              if (switched.low[2] > ground_[i]->low[2]) {
+              const VoxelReturns prev_ground = *ground_[i];
+              if (switched.low[2] > prev_ground.low[2]) {
                 prune_underside_bins(i, switched);
               }
+              prune_stale_drifted_bins(i, prev_ground, switched);
+              ground_[i] = switched;
+              invalidateSupportPlanes3x3(x + dx, y + dy);
+              any_ground_changed = true;
+              merge_support_band(i);
+              markFrameTouched(i);
+              last_updated_ground_indices_.push_back(i);
+              enqueue(x + dx, y + dy);
+              switched_ground = true;
+            }
+          }
+          // Heal stale (>= 15 s) Point-LIO Z-drifted floor anchors when a continuous fresh
+          // floor sheet arrives within bounded slope (curbs fail find_matching_bin and
+          // prune_stale_drifted_bins never removes elevated >= surface_max curb surfaces).
+          if (!switched_ground && parent_fresh && ground_anchor_stale(i) &&
+            std::abs(ground_[i]->low[2] - support[2]) > 0.020)
+          {
+            const auto * matched = find_matching_bin(columns_[i], support, false);
+            if (matched != nullptr && !is_stale_frame(matched->last_frame) &&
+              std::abs(matched->low[2] - support[2]) + 0.015 <
+              std::abs(ground_[i]->low[2] - support[2]))
+            {
+              const VoxelReturns switched = *matched;
+              const VoxelReturns prev_ground = *ground_[i];
+              prune_stale_drifted_bins(i, prev_ground, switched);
               ground_[i] = switched;
               invalidateSupportPlanes3x3(x + dx, y + dy);
               any_ground_changed = true;
@@ -486,6 +595,9 @@ void GroundColumnGrid::observe(
   if (any_ground_changed) {
     floor_planes_.clear();
   }
+  if (any_ground_changed || any_overhead_changed) {
+    ceiling_planes_.clear();
+  }
   for (const auto idx : queued_indices) {bfs_queued_[idx] = 0U;}
   if (config_.tunnel_free_enabled) {
     for (const auto i : frame_touched_indices_) {
@@ -495,7 +607,7 @@ void GroundColumnGrid::observe(
       if (!hasOverhead(x, y)) {
         if (tunnel_free_observations_[i] > 0U) {
           const auto raw = rawState(x, y);
-          if (raw == ColumnState::kOccupied || raw == ColumnState::kUnknown) {
+          if (raw == ColumnState::kOccupied) {
             tunnel_free_observations_[i] = 0U;
           }
         }
@@ -506,7 +618,7 @@ void GroundColumnGrid::observe(
         if (tunnel_free_observations_[i] < 65535U) {
           ++tunnel_free_observations_[i];
         }
-      } else if (raw == ColumnState::kOccupied || raw == ColumnState::kUnknown) {
+      } else if (raw == ColumnState::kOccupied) {
         tunnel_free_observations_[i] = 0U;
       }
     }
@@ -524,7 +636,8 @@ void GroundColumnGrid::observeBoundaryPoints(
   // Clear raw_state_cache_ when any column changes because neighbor isDropOffStep/isRoughBump
   // queries read adjacent columns_.
   if (points.empty()) {return;}
-  bool any_inserted = false;
+  std::vector<std::pair<int, int>> inserted_xy;
+  inserted_xy.reserve(points.size());
   for (const auto & p : points) {
     if (!std::all_of(p.begin(), p.end(), [](double v) {return std::isfinite(v);})) {continue;}
     const int x = static_cast<int>(std::floor((p[0] - origin_x_) / resolution_));
@@ -538,18 +651,47 @@ void GroundColumnGrid::observeBoundaryPoints(
       4 * ((p[0] - origin_x_) / resolution_ - x)), 0, 3);
     const int py = std::clamp(static_cast<int>(
       4 * ((p[1] - origin_y_) / resolution_ - y)), 0, 3);
-    const ReturnExtent extent{p, p, {p[0], p[1], p[0], p[1]}, p[2], 1U};
+    const ReturnExtent extent{p, p, {p[0], p[1], p[0], p[1]}, p[2], 1U, frame_counter_};
     const VoxelReturns observed{extent, {{py * 4 + px, extent}}};
     const auto inserted = column.emplace(bin, observed);
     if (!inserted.second) {extendReturns(inserted.first->second, observed);}
     if (!overhead_before && hasOverhead(x, y)) {
       support_planes_.erase(i);
     }
-    any_inserted = true;
+    inserted_xy.emplace_back(x, y);
   }
-  if (any_inserted) {
-    raw_state_cache_.clear();
+  if (!inserted_xy.empty()) {
+    if (!ceiling_planes_.empty()) {ceiling_planes_.clear();}
+    if (!raw_state_cache_.empty()) {
+      const int r_inv = std::max({
+        5, config_.ceiling_plane_radius,
+        static_cast<int>(std::ceil((config_.ceiling_plane_min_extent + 0.05) / resolution_))});
+      for (const auto & bp : inserted_xy) {
+        for (int dy = -r_inv; dy <= r_inv; ++dy) {
+          for (int dx = -r_inv; dx <= r_inv; ++dx) {
+            if (valid(bp.first + dx, bp.second + dy)) {
+              raw_state_cache_.erase(index(bp.first + dx, bp.second + dy));
+            }
+          }
+        }
+      }
+    }
   }
+}
+
+GroundColumnGrid::CellEvaluation GroundColumnGrid::evaluateCell(int x, int y) const
+{
+  CellEvaluation eval = rawStateEval(x, y);
+  if (eval.state == ColumnState::kTunnelFree && config_.tunnel_free_enabled &&
+    config_.tunnel_free_confirm_frames > 1)
+  {
+    if (tunnel_free_observations_[index(x, y)] <
+      static_cast<unsigned int>(config_.tunnel_free_confirm_frames))
+    {
+      eval.state = ColumnState::kFree;
+    }
+  }
+  return eval;
 }
 
 std::optional<double> GroundColumnGrid::ground(int x, int y) const
@@ -582,10 +724,11 @@ bool GroundColumnGrid::clearVoxel(
   const int x = static_cast<int>(std::floor((point[0] - origin_x_) / resolution_));
   const int y = static_cast<int>(std::floor((point[1] - origin_y_) / resolution_));
   if (!valid(x, y)) {return false;}
-  const bool disconnected_before = hasDisconnectedLowerReturn(x, y);
   auto & column = columns_[index(x, y)];
+  if (column.empty()) {return false;}
   const auto found = column.find(static_cast<int>(std::floor(point[2] / config_.voxel_resolution)));
   if (found == column.end()) {return false;}
+  const bool disconnected_before = hasDisconnectedLowerReturn(x, y);
   // A ray passing above a stored ground-surface return does not contradict it: a
   // grazing ray inside the same voxel would otherwise erase a horizontal surface
   // (a platform edge) and leave the column empty and ray-observed, i.e. falsely
@@ -661,7 +804,8 @@ bool GroundColumnGrid::clearVoxel(
   }
   // Removing the last overhead return disables the local board-support model.
   support_planes_.erase(index(x, y));
-  raw_state_cache_.clear();
+  if (!raw_state_cache_.empty()) {raw_state_cache_.clear();}
+  if (!ceiling_planes_.empty()) {ceiling_planes_.clear();}
   const bool support_changed = removed_support ||
     disconnected_before != hasDisconnectedLowerReturn(x, y);
   if (support_changed) {
@@ -669,7 +813,7 @@ bool GroundColumnGrid::clearVoxel(
     // obstacle does not change a floor fit unless it changes support ambiguity.
     // A newly usable neighbour must invalidate formerly trimmed local fits.
     invalidateSupportPlanes3x3(x, y);
-    floor_planes_.clear();
+    if (!floor_planes_.empty()) {floor_planes_.clear();}
   }
   return support_changed;
 }
@@ -688,6 +832,7 @@ void GroundColumnGrid::clear()
 {
   support_planes_.clear();
   floor_planes_.clear();
+  ceiling_planes_.clear();
   raw_state_cache_.clear();
   for (auto & c : columns_) {c.clear();}
   std::fill(ground_.begin(), ground_.end(), std::nullopt);
@@ -697,5 +842,6 @@ void GroundColumnGrid::clear()
   cleared_ground_indices_.clear();
   last_updated_ground_indices_.clear();
   std::fill(tunnel_free_observations_.begin(), tunnel_free_observations_.end(), 0U);
+  frame_counter_ = 0U;
 }
 }  // namespace ats_rog_map

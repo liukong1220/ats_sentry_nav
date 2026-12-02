@@ -85,7 +85,14 @@ public:
   void observe(const std::vector<std::array<double, 3>> & points,
     const std::array<double, 3> & robot_ground);
   void observeBoundaryPoints(const std::vector<std::array<double, 3>> & points);
+  struct CellEvaluation
+  {
+    ColumnState state{ColumnState::kUnknown};
+    bool step_or_bump{false};
+  };
   ColumnState state(int x, int y) const;
+  CellEvaluation evaluateCell(int x, int y) const;
+  bool columnEmpty(int x, int y) const {return !valid(x, y) || columns_[index(x, y)].empty();}
   std::optional<double> ground(int x, int y) const;
   void clear();
   // Return true when clearing changes connected support or its usability by
@@ -119,6 +126,7 @@ private:
     std::array<double, 4> xy_bounds;  // min x/y, max x/y of every retained return
     double z_sum{0.0};
     std::uint32_t count{0U};
+    std::uint32_t last_frame{0U};
     double meanZ() const
     {
       return count > 0U ? z_sum / static_cast<double>(count) : 0.5 * (low[2] + high[2]);
@@ -160,7 +168,7 @@ private:
     std::vector<std::array<double, 2>> hull;
   };
   std::optional<SupportPlane> fitSupportPlane(
-    const std::vector<const VoxelReturns *> & supports) const;
+    const VoxelReturns * const * supports, std::size_t count) const;
   std::optional<CeilingPlane> ceilingPlane(int x, int y) const;
   std::optional<CeilingPlane> floorPlane(int x, int y) const;
   std::optional<CeilingPlane> robustPlane(
@@ -176,6 +184,7 @@ private:
   std::optional<SupportInterval> voxelSupportInterval(int x, int y,
     const ReturnExtent & evidence) const;
   bool hasDisconnectedLowerReturn(int x, int y) const;
+  CellEvaluation rawStateEval(int x, int y) const;
   ColumnState rawState(int x, int y) const;
   bool valid(int x, int y) const;
   std::size_t index(int x, int y) const;
@@ -201,8 +210,10 @@ private:
   // caches are incrementally invalidated whenever ground/column evidence changes.
   mutable std::unordered_map<std::size_t, std::vector<SupportPlane>> support_planes_;
   mutable std::unordered_map<std::size_t, std::optional<CeilingPlane>> floor_planes_;
-  mutable std::unordered_map<std::size_t, ColumnState> raw_state_cache_;
+  mutable std::unordered_map<std::size_t, std::optional<CeilingPlane>> ceiling_planes_;
+  mutable std::unordered_map<std::size_t, CellEvaluation> raw_state_cache_;
   std::size_t out_of_range_{0};
+  std::uint32_t frame_counter_{0U};
 };
 }  // namespace ats_rog_map
 #endif  // ATS_ROG_MAP__GROUND_COLUMN_HPP_

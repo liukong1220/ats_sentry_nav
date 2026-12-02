@@ -382,6 +382,27 @@ void PlanningMapPublisher::processProjection(
       ? static_cast<int>(std::llround((f_ox - g_ox) * g_inv_res)) : 0;
     const int aligned_sy = aligned_same_res
       ? static_cast<int>(std::llround((f_oy - g_oy) * g_inv_res)) : 0;
+    const auto & tf_grid = response.tunnel_free_grid;
+    const bool check_tf_guard =
+      fusion_params_.tunnel_free_suppresses_terrain &&
+      !tf_grid.data.empty() &&
+      tf_grid.info.width == fg.info.width &&
+      tf_grid.info.height == fg.info.height;
+    const int tf_halo = std::max(1, std::min(5, static_cast<int>(std::lround(0.25 / f_res))));
+    const auto nearTunnelFree = [&](std::uint32_t fx, std::uint32_t fy) {
+        if (!check_tf_guard) {return false;}
+        const int x0 = std::max(0, static_cast<int>(fx) - tf_halo);
+        const int x1 = std::min(static_cast<int>(fg.info.width) - 1, static_cast<int>(fx) + tf_halo);
+        const int y0 = std::max(0, static_cast<int>(fy) - tf_halo);
+        const int y1 = std::min(static_cast<int>(fg.info.height) - 1, static_cast<int>(fy) + tf_halo);
+        for (int yy = y0; yy <= y1; ++yy) {
+          const std::size_t row = static_cast<std::size_t>(yy) * tf_grid.info.width;
+          for (int xx = x0; xx <= x1; ++xx) {
+            if (tf_grid.data[row + static_cast<std::size_t>(xx)] > 0) {return true;}
+          }
+        }
+        return false;
+      };
     for (std::uint32_t fy = 0; fy < fg.info.height; ++fy) {
       const double ly = (static_cast<double>(fy) + 0.5) * f_res;
       const std::size_t frow = static_cast<std::size_t>(fy) * fg.info.width;
@@ -404,6 +425,9 @@ void PlanningMapPublisher::processProjection(
           const std::size_t gidx =
             static_cast<std::size_t>(gy) * static_cast<std::size_t>(g_w) +
             static_cast<std::size_t>(gx);
+          // Do not let 2.5D terrain_analysis_ext overhang bleed overwrite an odom_layer cell
+          // already verified free inside/beside a tunnel_free overhead corridor.
+          if (global_grid->data[gidx] == 0 && nearTunnelFree(fx, fy)) {continue;}
           global_grid->data[gidx] = 100;
         }
       }

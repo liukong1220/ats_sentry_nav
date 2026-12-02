@@ -743,6 +743,12 @@ int main(int argc, char **argv) {
         }
       }
       if (use_slab_overhead) {
+        // Scale underside-slab averaging radius to physical meters (~0.15 m) so 5 cm voxels
+        // under a passable >=0.249 m beam front face still gather enough underside samples
+        // without lowering the 0.249 m headroom gate or affecting <=0.219 m body obstacles.
+        const int slab_rad = std::max(
+            1, std::min(3, static_cast<int>(
+                std::lround(0.15 / std::max(1e-3, static_cast<double>(planarVoxelSize))))));
         for (int indX = 0; indX < planarVoxelWidth; ++indX) {
           for (int indY = 0; indY < planarVoxelWidth; ++indY) {
             const int ind = planarVoxelWidth * indX + indY;
@@ -757,14 +763,20 @@ int main(int argc, char **argv) {
                   own_mean < traversabilityOverheadHeight - 0.012)) {
               double sum = planarOverheadSlabSum[ind];
               int cnt = own_cnt;
-              for (int dx = -1; dx <= 1; ++dx) {
+              for (int dx = -slab_rad; dx <= slab_rad; ++dx) {
                 const int nx = indX + dx;
                 if (nx < 0 || nx >= planarVoxelWidth) {continue;}
-                for (int dy = -1; dy <= 1; ++dy) {
+                for (int dy = -slab_rad; dy <= slab_rad; ++dy) {
                   if (dx == 0 && dy == 0) {continue;}
                   const int ny = indY + dy;
                   if (ny < 0 || ny >= planarVoxelWidth) {continue;}
                   const int nb = planarVoxelWidth * nx + ny;
+                  // Skip adjacent vertical walls or elevated steps so sidewall returns in
+                  // (body_max_rel, overhead) do not poison a tunnel floor cell's underside slab.
+                  if (planarVoxelMaxRelHeight[nb] >= traversabilitySafeHeightThre ||
+                      std::fabs(planarVoxelElev[nb] - planarVoxelElev[ind]) > 0.045f) {
+                    continue;
+                  }
                   sum += planarOverheadSlabSum[nb];
                   cnt += planarOverheadSlabCount[nb];
                 }

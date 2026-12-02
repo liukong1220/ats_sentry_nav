@@ -80,8 +80,12 @@ inline float groundBandQuantile(
   }
   std::size_t hi = n;
   if (overhead_height > 0.0 && std::isfinite(overhead_height)) {
+    // Cap the ground-band quantile ceiling to 0.08 m above the local lowest floor cluster so
+    // adjacent vertical sidewall points (0.08..0.249 m) aggregated in the 3x3 neighborhood do not
+    // pull tunnel-edge ground elevation upward and shrink 0.250 m lintel headroom below 0.249 m.
+    const double band = std::min(overhead_height, 0.08);
     const float limit = static_cast<float>(
-      static_cast<double>(sorted_z[anchor]) + overhead_height);
+      static_cast<double>(sorted_z[anchor]) + band);
     hi = anchor + 1U;
     while (hi < n && sorted_z[hi] < limit) {
       ++hi;

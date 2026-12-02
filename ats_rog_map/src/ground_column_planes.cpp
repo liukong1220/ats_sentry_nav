@@ -13,12 +13,13 @@ namespace ats_rog_map
 {
 
 std::optional<GroundColumnGrid::SupportPlane> GroundColumnGrid::fitSupportPlane(
-  const std::vector<const VoxelReturns *> & supports) const
+  const VoxelReturns * const * supports, std::size_t count) const
 {
-  if (supports.size() < 6) {return std::nullopt;}
+  if (count < 6) {return std::nullopt;}
   std::vector<const ReturnExtent *> patches;
-  for (const auto * support : supports) {
-    for (const auto & patch : support->patches) {patches.push_back(&patch.second);}
+  patches.reserve(count * 4U);
+  for (std::size_t si = 0; si < count; ++si) {
+    for (const auto & patch : supports[si]->patches) {patches.push_back(&patch.second);}
   }
   Point mean{};
   for (const auto * patch : patches) {
@@ -89,24 +90,49 @@ std::optional<std::array<double, 2>> GroundColumnGrid::supportBounds(
   int x, int y, double query_x, double query_y, double * plane_z) const
 {
   if (plane_z) {*plane_z = std::numeric_limits<double>::quiet_NaN();}
-  // A neighbouring identity contradicted by a disconnected lower return must
-  // not constrain an independently measured level to which it cannot connect.
-  // Keep the column's own support and all unambiguous neighbours; absent own
-  // support keeps the conservative original neighbourhood.
+  const auto eval_fits = [&](const std::vector<SupportPlane> & fits)
+    -> std::optional<std::array<double, 2>> {
+      bool have_fit = false;
+      double fit_lower = std::numeric_limits<double>::infinity();
+      double fit_upper = -std::numeric_limits<double>::infinity();
+      double fit_estimate = -std::numeric_limits<double>::infinity();
+      for (const auto & fit : fits) {
+        bool enclosed = true;
+        for (std::size_t i = 0; i < fit.hull.size(); ++i) {
+          const auto & a = fit.hull[i];
+          const auto & b = fit.hull[(i + 1) % fit.hull.size()];
+          if ((b[0] - a[0]) * (query_y - a[1]) - (b[1] - a[1]) * (query_x - a[0]) < -1e-12) {
+            enclosed = false; break;
+          }
+        }
+        if (enclosed) {
+          const double z = fit.plane.at(query_x, query_y);
+          have_fit = true;
+          fit_lower = std::min(fit_lower, z - fit.plane.tol);
+          fit_upper = std::max(fit_upper, z + fit.plane.tol);
+          fit_estimate = std::max(fit_estimate, z);
+        }
+      }
+      if (!have_fit) {return std::nullopt;}
+      if (plane_z) {*plane_z = fit_estimate;}
+      return std::array<double, 2>{fit_lower, fit_upper};
+    };
+  const auto cell_idx = index(x, y);
+  auto cached = support_planes_.find(cell_idx);
+  if (cached != support_planes_.end()) {
+    if (auto res = eval_fits(cached->second)) {return res;}
+  }
   const auto compatible = [&](int nx, int ny) {
-      const auto & own = ground_[index(x, y)];
+      const auto & own = ground_[cell_idx];
       const auto & other = ground_[index(nx, ny)];
       if (!own || !other || (x == nx && y == ny)) {return true;}
       const auto & a = own->low;
       const auto & b = other->low;
-      // When this column already has its own connected ground, only neighbours on the same
-      // continuous elevation surface may bound its local Lipschitz slope cone. Mixing a
-      // disconnected upper platform or wall top (e.g. +0.20..0.40 m across a retaining wall)
-      // makes lower > upper and turns the 5 cm floor strip along every tunnel wall into kUnknown.
       return std::abs(a[2] - b[2]) <= config_.max_ground_slope *
         std::hypot(a[0] - b[0], a[1] - b[1]) + config_.support_noise + 1e-6;
     };
-  std::vector<const VoxelReturns *> supports;
+  std::array<const VoxelReturns *, 9> supports{};
+  std::size_t supports_n = 0;
   double lower = -std::numeric_limits<double>::infinity();
   double upper = std::numeric_limits<double>::infinity();
   for (int dy = -1; dy <= 1; ++dy) {
@@ -114,68 +140,36 @@ std::optional<std::array<double, 2>> GroundColumnGrid::supportBounds(
       if (!valid(x + dx, y + dy)) {continue;}
       const auto & p = ground_[index(x + dx, y + dy)];
       if (!p || !compatible(x + dx, y + dy)) {continue;}
-      supports.push_back(&*p);
+      supports[supports_n++] = &*p;
       lower = std::max(lower, p->low[2] - config_.max_ground_slope *
         std::hypot(query_x - p->low[0], query_y - p->low[1]));
       upper = std::min(upper, p->high[2] + config_.max_ground_slope *
         std::hypot(query_x - p->high[0], query_y - p->high[1]));
     }
   }
-  if (supports.empty()) {return std::nullopt;}
-  // Fit only observed connected supports, not arbitrary low points or a
-  // diagnostic/interpolated floor. Reject steps, rank deficiency and extrapolation.
-  auto cached = support_planes_.find(index(x, y));
+  if (supports_n == 0) {return std::nullopt;}
   if (cached == support_planes_.end()) {
     std::vector<SupportPlane> fits;
-    if (auto fit = fitSupportPlane(supports)) {fits.push_back(std::move(*fit));}
+    if (auto fit = fitSupportPlane(supports.data(), supports_n)) {fits.push_back(std::move(*fit));}
     else if (hasOverhead(x, y)) {
-      // Two adjacent rows/columns retain this column and exclude only the
-      // opposite outer row. Every fit still needs six observed connected columns.
       for (int side = 0; side < 4; ++side) {
-        std::vector<const VoxelReturns *> local;
+        std::array<const VoxelReturns *, 6> local{};
+        std::size_t local_n = 0;
         for (int dy = -1; dy <= 1; ++dy) {
           for (int dx = -1; dx <= 1; ++dx) {
             if ((side == 0 && dx == -1) || (side == 1 && dx == 1) ||
               (side == 2 && dy == -1) || (side == 3 && dy == 1) ||
               !valid(x + dx, y + dy)) {continue;}
             const auto & floor = ground_[index(x + dx, y + dy)];
-            if (floor && compatible(x + dx, y + dy)) {local.push_back(&*floor);}
+            if (floor && compatible(x + dx, y + dy)) {local[local_n++] = &*floor;}
           }
         }
-        if (auto fit = fitSupportPlane(local)) {fits.push_back(std::move(*fit));}
+        if (auto fit = fitSupportPlane(local.data(), local_n)) {fits.push_back(std::move(*fit));}
       }
     }
-    cached = support_planes_.emplace(index(x, y), std::move(fits)).first;
+    cached = support_planes_.emplace(cell_idx, std::move(fits)).first;
+    if (auto res = eval_fits(cached->second)) {return res;}
   }
-  bool have_fit = false;
-  double fit_lower = std::numeric_limits<double>::infinity();
-  double fit_upper = -std::numeric_limits<double>::infinity();
-  double fit_estimate = -std::numeric_limits<double>::infinity();
-  for (const auto & fit : cached->second) {
-    bool enclosed = true;
-    for (std::size_t i = 0; i < fit.hull.size(); ++i) {
-      const auto & a = fit.hull[i];
-      const auto & b = fit.hull[(i + 1) % fit.hull.size()];
-      const double cross = (b[0] - a[0]) * (query_y - a[1]) -
-        (b[1] - a[1]) * (query_x - a[0]);
-      if (cross < -1e-12) {enclosed = false; break;}
-    }
-    if (enclosed) {
-      const double z = fit.plane.at(query_x, query_y);
-      have_fit = true;
-      fit_lower = std::min(fit_lower, z - fit.plane.tol);
-      fit_upper = std::max(fit_upper, z + fit.plane.tol);
-      fit_estimate = std::max(fit_estimate, z);
-    }
-  }
-  if (have_fit) {
-    if (plane_z) {*plane_z = fit_estimate;}
-    return std::array<double, 2>{fit_lower, fit_upper};
-  }
-  // No valid planar support: retain the full Lipschitz uncertainty. An
-  // inconsistent neighbourhood is unknown, never repaired by selecting a minimum.
-  // Returns a few mm apart carry measurement noise beyond the slope bound.
-  // Up to support_noise the interval spans both ends; beyond it is unknown.
   if (lower > upper + config_.support_noise + 1e-9) {return std::nullopt;}
   return std::array<double, 2>{std::min(lower, upper), std::max(lower, upper)};
 }
@@ -293,6 +287,9 @@ std::optional<GroundColumnGrid::SupportInterval> GroundColumnGrid::voxelSupportI
 std::optional<GroundColumnGrid::CeilingPlane> GroundColumnGrid::ceilingPlane(int x, int y) const
 {
   if (!config_.ceiling_plane_enabled) {return std::nullopt;}
+  const auto cell_idx = index(x, y);
+  const auto cached = ceiling_planes_.find(cell_idx);
+  if (cached != ceiling_planes_.end()) {return cached->second;}
   const double clearance = config_.robot_height + config_.top_margin;
   const int plane_radius = std::max(
     config_.ceiling_plane_radius,
@@ -357,14 +354,16 @@ std::optional<GroundColumnGrid::CeilingPlane> GroundColumnGrid::ceilingPlane(int
       }
     }
   }
+  std::optional<CeilingPlane> fit;
   if (static_cast<int>(underside_points.size()) >= config_.ceiling_plane_min_points) {
-    if (auto fit = robustPlane(
-        underside_points, config_.ceiling_plane_band, config_.ceiling_plane_max_slope))
-    {
-      return fit;
-    }
+    fit = robustPlane(
+      underside_points, config_.ceiling_plane_band, config_.ceiling_plane_max_slope);
   }
-  return robustPlane(all_points, config_.ceiling_plane_band, config_.ceiling_plane_max_slope);
+  if (!fit) {
+    fit = robustPlane(all_points, config_.ceiling_plane_band, config_.ceiling_plane_max_slope);
+  }
+  ceiling_planes_.emplace(cell_idx, fit);
+  return fit;
 }
 
 std::optional<GroundColumnGrid::CeilingPlane> GroundColumnGrid::robustPlane(
@@ -456,7 +455,7 @@ std::optional<GroundColumnGrid::CeilingPlane> GroundColumnGrid::robustPlane(
   }
   const double span_x = hi_x - lo_x;
   const double span_y = hi_y - lo_y;
-  const double min_narrow_extent = std::min(config_.ceiling_plane_min_extent, 0.14);
+  const double min_narrow_extent = std::min(config_.ceiling_plane_min_extent, 0.10);
   if (std::max(span_x, span_y) < config_.ceiling_plane_min_extent ||
     std::min(span_x, span_y) < min_narrow_extent)
   {return std::nullopt;}
@@ -721,9 +720,12 @@ bool GroundColumnGrid::isDropOffStep(int x, int y) const
         const double horiz = std::hypot(low_pt[0] - ng->high[0], low_pt[1] - ng->high[1]);
         const double drop = low_pt[2] - ng->high[2];
         if (drop >= max_cliff_drop) {continue;}
+        const std::uint32_t fi = ground_[i]->last_frame, fn = ng->last_frame;
+        const bool cross_epoch = (fi > fn ? fi - fn : fn - fi) >= 150U;
         const double threshold = std::max(
           config_.surface_max,
-          config_.max_ground_slope * horiz + config_.support_noise + 0.015);
+          config_.max_ground_slope * horiz + config_.support_noise + 0.015) +
+          (cross_epoch ? 0.045 : 0.0);
         if (drop <= threshold) {continue;}
         bool neighbor_has_wall_or_ramp = false;
         for (const auto & nbin : columns_[nidx]) {
@@ -782,58 +784,57 @@ bool GroundColumnGrid::isRoughBump(int x, int y) const
   if (!valid(x, y) || hasOverhead(x, y)) {return false;}
   const auto & gc = ground_[index(x, y)];
   if (!gc) {return false;}
-  // Detect high-frequency non-monotonic ground undulations (e.g. cobblestone/speed-bump
-  // obstacle zones taller than wheel climb clearance) using exact distance-weighted
-  // second difference across nearest observed neighbors within 5..15 cm on each side.
-  // Flat floors, constant-slope ramps (even with unevenly spaced missing cells), and
-  // monotonic ramp creases produce <= 0 product or zero residual and are unaffected.
+  // Detect high-frequency non-monotonic ground bumps via distance-weighted 2nd difference.
   const int max_s = std::max(2, std::min(4, static_cast<int>(std::lround(0.15 / resolution_))));
   const double max_bump_jump = config_.robot_height + config_.top_margin - 0.01;
-  const auto sampleNearbyZ = [&](int nx, int ny, double & out_z) -> bool {
+  const auto sampleNearbyZ = [&](int nx, int ny, double & out_z, std::uint32_t & out_f) -> bool {
       if (!valid(nx, ny) || hasOverhead(nx, ny)) {return false;}
       const auto idx = index(nx, ny);
-      // Only compare against connected ground surfaces; never sample non-ground vertical wall
-      // returns (which would falsely flag flat corridor floors 10-15 cm from a wall as bumps).
       if (!ground_[idx]) {return false;}
       out_z = ground_[idx]->meanZ();
+      out_f = ground_[idx]->last_frame;
       return true;
     };
-  // Use cell meanZ() so single-point LIO outliers on sloped ramps never trigger false bumps,
-  // and ignore neighbors separated by >= max_bump_jump (2-level overpass decks vs underpass).
   const auto checkAxis = [&](int ax, int ay) -> bool {
       const double z0 = gc->meanZ();
+      const std::uint32_t f0 = gc->last_frame;
       double zm = 0.0, zp = 0.0;
+      std::uint32_t fm = f0, fp = f0;
       int dm_cells = 0, dp_cells = 0;
       const int order[3] = {std::min(2, max_s), max_s, 1};
       for (int s : order) {
-        if (sampleNearbyZ(x - ax * s, y - ay * s, zm)) {dm_cells = s; break;}
+        if (sampleNearbyZ(x - ax * s, y - ay * s, zm, fm)) {dm_cells = s; break;}
       }
       for (int s : order) {
-        if (sampleNearbyZ(x + ax * s, y + ay * s, zp)) {dp_cells = s; break;}
+        if (sampleNearbyZ(x + ax * s, y + ay * s, zp, fp)) {dp_cells = s; break;}
       }
       if (dm_cells == 0 || dp_cells == 0) {return false;}
-      const double dm = z0 - zm;
-      const double dp = z0 - zp;
+      const double dm = z0 - zm, dp = z0 - zp;
       if (std::abs(dm) >= max_bump_jump || std::abs(dp) >= max_bump_jump) {return false;}
       if (dm * dp <= 0.0 || std::min(std::abs(dm), std::abs(dp)) <= 0.018) {return false;}
       const double z_interp =
         (static_cast<double>(dp_cells) * zm + static_cast<double>(dm_cells) * zp) /
         static_cast<double>(dm_cells + dp_cells);
-      return std::abs(z0 - z_interp) > 0.032;
+      const std::uint32_t span = std::max({f0, fm, fp}) - std::min({f0, fm, fp});
+      return std::abs(z0 - z_interp) > (span >= 150U ? 0.075 : 0.032);
     };
   return checkAxis(1, 0) || checkAxis(0, 1);
 }
 
-ColumnState GroundColumnGrid::rawState(int x, int y) const
+GroundColumnGrid::CellEvaluation GroundColumnGrid::rawStateEval(int x, int y) const
 {
-  if (!valid(x, y)) {return ColumnState::kUnknown;}
+  if (!valid(x, y)) {return CellEvaluation{ColumnState::kUnknown, false};}
   const auto cell_idx = index(x, y);
   const auto cached = raw_state_cache_.find(cell_idx);
   if (cached != raw_state_cache_.end()) {return cached->second;}
+  if (isDropOffStep(x, y) || isRoughBump(x, y)) {
+    const CellEvaluation res{ColumnState::kOccupied, true};
+    raw_state_cache_.emplace(cell_idx, res);
+    return res;
+  }
   const ColumnState computed = [&]() -> ColumnState {
-  if (isDropOffStep(x, y) || isRoughBump(x, y)) {return ColumnState::kOccupied;}
-  const auto observed = std::max(static_cast<int>(columns_[index(x, y)].size()),
-    ray_observed_[index(x, y)] ? 1 : 0);
+  const auto observed = std::max(static_cast<int>(columns_[cell_idx].size()),
+    ray_observed_[cell_idx] ? 1 : 0);
   if (observed < config_.min_observed) {return ColumnState::kUnknown;}
   std::vector<double> heights;
   bool ceiling = false;
@@ -884,35 +885,33 @@ ColumnState GroundColumnGrid::rawState(int x, int y) const
             config_.robot_height + std::max(0.0, config_.top_margin - config_.support_noise);
           if (const auto board = boardClearance(x, y, evidence, plane)) {
             headroom = std::max(headroom, *board);
-            if (headroom >= board_min_clearance - 1e-9 && headroom < clearance) {
+            if (headroom >= board_min_clearance - 1e-9 && headroom < clearance) {headroom = clearance;}
+            low_z = support + headroom;
+            high_z = std::max(high_z, low_z);
+          } else if (plane) {
+            const double z_low = plane->at(evidence.low[0], evidence.low[1]);
+            const double cx = 0.5 * (evidence.xy_bounds[0] + evidence.xy_bounds[2]);
+            const double cy = 0.5 * (evidence.xy_bounds[1] + evidence.xy_bounds[3]);
+            const double z_mid = plane->at(cx, cy);
+            const double tol = std::min(config_.ceiling_plane_band,
+              std::max(plane->tol, config_.support_noise + 0.003)) + 1e-9;
+            const bool on_plane = std::abs(evidence.low[2] - z_low) <= tol ||
+              (evidence.low[2] >= z_low - (config_.ceiling_plane_band + 0.003) - 1e-9 &&
+                evidence.low[2] <= z_low + tol && evidence.meanZ() >= z_mid - 0.004 - 1e-9);
+            if (on_plane && std::max(headroom, z_mid - support) >= board_min_clearance - 1e-9 &&
+              headroom < clearance)
+            {
               headroom = clearance;
+              low_z = support + headroom;
+              high_z = std::max(high_z, low_z);
             }
-            // The board is one surface: the heights below describe it at this clearance.
-            low_z = support + headroom;
-            high_z = std::max(high_z, low_z);
-          } else if (plane &&
-            std::abs(evidence.low[2] - plane->at(evidence.low[0], evidence.low[1])) <=
-              std::min(config_.ceiling_plane_band,
-                std::max(plane->tol, config_.support_noise + 0.003)) + 1e-9 &&
-            headroom >= board_min_clearance - 1e-9 && headroom < clearance)
-          {
-            // When the underside return snaps to a verified horizontal ceiling plane (even
-            // near a tunnel mouth where floorPlane is incomplete or LIO Z jitters 4-8 mm),
-            // absorb <= support_noise jitter while strictly keeping >= 0.244 m (> 0.242 m).
-            headroom = clearance;
-            low_z = support + headroom;
-            high_z = std::max(high_z, low_z);
           } else if (!plane && headroom >= clearance - 0.015 - 1e-9 && headroom < clearance) {
-            // Unbiased vertical beam front-face bottom-edge estimator before underside plane fits.
             if (const auto floor = floorPlane(x, y)) {
               const auto & col_bins = columns_[index(x, y)];
-              const int b0 = static_cast<int>(
-                std::floor(evidence.low[2] / config_.voxel_resolution));
-              const auto it0 = col_bins.find(b0);
-              const auto it1 = col_bins.find(b0 + 1);
+              const int b0 = static_cast<int>(std::floor(evidence.low[2] / config_.voxel_resolution));
+              const auto it0 = col_bins.find(b0), it1 = col_bins.find(b0 + 1);
               if (it0 != col_bins.end() && it1 != col_bins.end() &&
-                it1->second.count >= 8U &&
-                it1->second.high[2] - it1->second.low[2] >= 0.025)
+                it1->second.count >= 8U && it1->second.high[2] - it1->second.low[2] >= 0.025)
               {
                 const std::uint64_t total_cnt = it0->second.count + it1->second.count;
                 const double mean_z = total_cnt > 0U ?
@@ -921,8 +920,7 @@ ColumnState GroundColumnGrid::rawState(int x, int y) const
                 const double z_top = static_cast<double>(b0 + 2) * config_.voxel_resolution;
                 const double cx = 0.5 * (evidence.xy_bounds[0] + evidence.xy_bounds[2]);
                 const double cy = 0.5 * (evidence.xy_bounds[1] + evidence.xy_bounds[3]);
-                const double edge_hr = (2.0 * mean_z - z_top) - floor->at(cx, cy);
-                if (edge_hr >= board_min_clearance - 1e-9) {
+                if ((2.0 * mean_z - z_top) - floor->at(cx, cy) >= board_min_clearance - 1e-9) {
                   headroom = clearance;
                   low_z = support + headroom;
                   high_z = std::max(high_z, low_z);
@@ -931,23 +929,24 @@ ColumnState GroundColumnGrid::rawState(int x, int y) const
             }
           }
           if (headroom < clearance - 1e-9) {
-            // Keep borderline unverified beam edges kUnknown (never kFree) until closer scans
-            // establish floor/ceiling planes for the exact 0.249 m headroom gate.
-            const bool own_ground_low_headroom =
-              ground_[index(x, y)].has_value() &&
-              (low_z - ground_[index(x, y)]->high[2] <
-                clearance - 2.0 * config_.support_noise - 1e-9);
+            const auto & own_g = ground_[index(x, y)];
+            const bool own_ground_low_headroom = own_g.has_value() &&
+              (low_z - own_g->high[2] < clearance - 2.0 * config_.support_noise - 1e-9);
+            const double mean_sup = own_g.has_value() ? std::min(support, own_g->meanZ()) : support;
+            const bool thin_borderline_underside = !plane &&
+              (evidence.high[2] - evidence.low[2] <= 0.045 + 1e-9) &&
+              (evidence.meanZ() - mean_sup >= board_min_clearance - 1e-9) &&
+              (evidence.low[2] - mean_sup >=
+                clearance - config_.ceiling_plane_band - config_.support_noise - 1e-9);
             if ((!own_ground_low_headroom && !interval->planar &&
                 (low_z - lower >= clearance - 1e-9)) ||
               (!plane && headroom >= clearance - 2.0 * config_.support_noise - 1e-9) ||
-              (!ground_[index(x, y)] && plane &&
+              thin_borderline_underside ||
+              (!own_g && plane &&
                 plane->at(evidence.low[0], evidence.low[1]) - lower >= clearance - 1e-9 &&
-                evidence.low[2] >=
-                  plane->at(evidence.low[0], evidence.low[1]) -
-                    (config_.ceiling_plane_band + 0.005)))
-            {
-              return ColumnState::kUnknown;
-            }
+                evidence.low[2] >= plane->at(evidence.low[0], evidence.low[1]) -
+                  (config_.ceiling_plane_band + 0.005)))
+            {return ColumnState::kUnknown;}
             return ColumnState::kOccupied;
           }
         }
@@ -976,23 +975,19 @@ ColumnState GroundColumnGrid::rawState(int x, int y) const
   return classifyGroundColumn(heights,
     observed, 0.0, config_, columns_[index(x, y)].size());
   }();
-  raw_state_cache_.emplace(cell_idx, computed);
-  return computed;
+  const CellEvaluation res{computed, false};
+  raw_state_cache_.emplace(cell_idx, res);
+  return res;
+}
+
+ColumnState GroundColumnGrid::rawState(int x, int y) const
+{
+  return rawStateEval(x, y).state;
 }
 
 ColumnState GroundColumnGrid::state(int x, int y) const
 {
-  const ColumnState raw = rawState(x, y);
-  if (raw == ColumnState::kTunnelFree && config_.tunnel_free_enabled &&
-    config_.tunnel_free_confirm_frames > 1)
-  {
-    if (tunnel_free_observations_[index(x, y)] <
-      static_cast<unsigned int>(config_.tunnel_free_confirm_frames))
-    {
-      return ColumnState::kFree;
-    }
-  }
-  return raw;
+  return evaluateCell(x, y).state;
 }
 
 
