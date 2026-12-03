@@ -177,8 +177,10 @@ void MincoPlannerNode::planYaw(
   // 足迹门禁，这里只在两种 yaw 时序之间选，不放宽任何判据。
   std::optional<ReferenceTrajectory> held;
   if (narrow_start_hold_length_ > 0.0 && trajectory.points.size() > 1U &&
-    std::isfinite(trajectory.points[1].clearance) &&
-    trajectory.points[1].clearance <= yaw_planner_.params().narrow_clearance_enter)
+    ((std::isfinite(trajectory.points[0].clearance) &&
+      trajectory.points[0].clearance <= yaw_planner_.params().narrow_clearance_enter) ||
+     (std::isfinite(trajectory.points[1].clearance) &&
+      trajectory.points[1].clearance <= yaw_planner_.params().narrow_clearance_enter)))
   {
     held = trajectory;
   }
@@ -222,7 +224,8 @@ void MincoPlannerNode::planYaw(
         forwardTunnelEntriesAligned(trajectory, planned_tunnels, tunnel_yaw_params_);
       const bool holding_aligned =
         forwardTunnelEntriesAligned(*held, holding_tunnels, tunnel_yaw_params_);
-      if ((!planned_aligned || holding_aligned) &&
+      const bool strictly_safer = holding.collisions.size() < planned.collisions.size();
+      if ((strictly_safer || !planned_aligned || holding_aligned) &&
         holding.collisions.size() <= planned.collisions.size() &&
         early(holding) <= early(planned))
       {

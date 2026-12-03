@@ -235,6 +235,7 @@ void MincoPlannerNode::declareAndLoadParams()
   declare_parameter<double>("yaw_acceleration_limit", yaw_params.yaw_acceleration_limit);
   declare_parameter<std::string>("yaw_open_area_mode", yaw_params.open_area_yaw_mode);
   declare_parameter<double>("yaw_narrow_start_hold_length", 0.0);
+  declare_parameter<std::string>("chassis_type", wheel_speed_time_scaling_params_.chassis_type);
   declare_parameter<double>(
     "wheel_speed_time_scaling_limit", wheel_speed_time_scaling_params_.wheel_speed_limit);
   declare_parameter<double>(
@@ -595,6 +596,15 @@ void MincoPlannerNode::declareAndLoadParams()
       get_logger(), "【航向参数告警】yaw_open_area_mode=%s 无效，已回退为 goal_heading。",
       yaw_params.open_area_yaw_mode.c_str());
     yaw_params.open_area_yaw_mode = "goal_heading";
+  }
+  get_parameter("chassis_type", wheel_speed_time_scaling_params_.chassis_type);
+  if (wheel_speed_time_scaling_params_.chassis_type != "swerve" &&
+    wheel_speed_time_scaling_params_.chassis_type != "omni_x")
+  {
+    RCLCPP_WARN(
+      get_logger(), "【底盘参数告警】chassis_type=%s 无效，已回退为 swerve。",
+      wheel_speed_time_scaling_params_.chassis_type.c_str());
+    wheel_speed_time_scaling_params_.chassis_type = "swerve";
   }
   get_parameter("wheel_speed_time_scaling_limit", wheel_speed_time_scaling_params_.wheel_speed_limit);
   get_parameter(

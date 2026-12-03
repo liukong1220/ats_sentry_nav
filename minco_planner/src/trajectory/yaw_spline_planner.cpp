@@ -101,7 +101,7 @@ void YawSplinePlanner::applyClearanceAware(
   std::vector<TunnelSegment> adjusted_tunnels;
   const std::vector<TunnelSegment> * active_tunnels = tunnels;
   std::vector<bool> tunnel_prefix_inserted;
-  if (tunnels != nullptr && !tunnels->empty()) {
+  if (tunnels != nullptr && !tunnels->empty() && params_.narrow_start_hold_length <= 0.0) {
     adjusted_tunnels = *tunnels;
     active_tunnels = &adjusted_tunnels;
     tunnel_prefix_inserted.assign(adjusted_tunnels.size(), false);
@@ -289,7 +289,8 @@ void YawSplinePlanner::applyClearanceAware(
     };
   const bool minimal_rotation = params_.open_area_yaw_mode == "minimal_rotation";
   const double narrow_start_hold = std::max(0.0, params_.narrow_start_hold_length);
-  const bool start_in_narrow = narrow_start_hold > 0.0 && point_count > 1U && narrow_flags[1];
+  const bool start_in_narrow =
+    narrow_start_hold > 0.0 && point_count > 1U && (narrow_flags[0] || narrow_flags[1]);
   const double start_s = trajectory.points.front().s;
   // 当前开阔段的过渡：yaw 从 open_start_yaw 经五次 smoothstep 到 open_start_yaw + open_delta。
   double open_start_yaw = 0.0;
@@ -445,9 +446,11 @@ void YawSplinePlanner::applyClearanceAware(
     }
     if (!tunnel_alignment && narrow_flags[i] && std::isfinite(tangent_yaws[i])) {
       desired_yaw = preferred_corridor_yaw(tangent_yaws[i], previous_yaw);
-      if (start_in_narrow && current.s - start_s <= narrow_start_hold) {
-        desired_yaw = normalizeAngle(initial_yaw);
-      }
+    }
+    // 起点位于窄净空或无先验盲区口袋内时，先按 initial_yaw 平移出 narrow_start_hold 距离再开始转向，
+    // 避免在窄口/未知边界原地或刚起步旋转就把方形车角扫进侧壁或未知栅格（仅在候选 held 规划器中启用）。
+    if (start_in_narrow && current.s - start_s <= narrow_start_hold) {
+      desired_yaw = normalizeAngle(initial_yaw);
     }
 
     // 最后按 yaw_rate_limit 裁剪，避免参考轨迹要求舵轮瞬时转向。

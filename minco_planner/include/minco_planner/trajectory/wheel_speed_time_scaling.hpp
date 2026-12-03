@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include "minco_planner/trajectory/local_time_scaling.hpp"
@@ -16,6 +17,8 @@ namespace minco_planner
 
 struct WheelSpeedTimeScalingParams
 {
+  // 底盘构型："swerve"（四舵轮，默认）或 "omni_x"（45° X 型四全向轮）。
+  std::string chassis_type = "swerve";
   // 单轮线速度上限（m/s）；<= 0 关闭。应低于底盘/MPC 的硬上限，给跟踪修正留余量。
   double wheel_speed_limit = 0.0;
   // 底盘中心到轮心的 x / y 半轴偏置（m），与 ats_swerve_mpc 的 wheel_base_x/y 同义。
@@ -39,14 +42,27 @@ struct WheelSpeedTimeScalingParams
   double clearance_speed_max = 0.0;
 };
 
-// 四个舵轮中最大的轮速：轮心速度 = 车体平移速度 + wz x r。vx/vy 为世界系速度。
+// 四轮中最大的轮速：vx/vy 为世界系速度。
+// - swerve：轮心二维速度模长 hypot(vx - wz*y_i, vy + wz*x_i)。
+// - omni_x：45° X 型全向轮滚速 |(±vx ± vy)/sqrt(2) + R_omni*wz|，R_omni = hypot(wheel_offset_x, wheel_offset_y)。
 inline double maxWheelSpeed(
-  const ReferencePoint & point, double wheel_offset_x, double wheel_offset_y)
+  const ReferencePoint & point, double wheel_offset_x, double wheel_offset_y,
+  const std::string & chassis_type = "swerve")
 {
   const double cos_yaw = std::cos(point.yaw);
   const double sin_yaw = std::sin(point.yaw);
   const double body_vx = cos_yaw * point.vx + sin_yaw * point.vy;
   const double body_vy = -sin_yaw * point.vx + cos_yaw * point.vy;
+  if (chassis_type == "omni_x") {
+    constexpr double kInvSqrt2 = 0.70710678118654752440;
+    const double r_omni = std::hypot(std::max(0.0, wheel_offset_x), std::max(0.0, wheel_offset_y));
+    const double w_term = r_omni * point.yaw_rate;
+    const double v_lf = std::abs((-body_vx + body_vy) * kInvSqrt2 + w_term);
+    const double v_lr = std::abs((-body_vx - body_vy) * kInvSqrt2 + w_term);
+    const double v_rr = std::abs((body_vx - body_vy) * kInvSqrt2 + w_term);
+    const double v_rf = std::abs((body_vx + body_vy) * kInvSqrt2 + w_term);
+    return std::max({v_lf, v_lr, v_rr, v_rf});
+  }
   double result = 0.0;
   for (const double sign_x : {1.0, -1.0}) {
     for (const double sign_y : {1.0, -1.0}) {
@@ -76,7 +92,7 @@ inline bool applyWheelSpeedTimeScaling(
   bool limited = false;
   for (std::size_t i = 0; i < count; ++i) {
     const double wheel_speed = maxWheelSpeed(
-      trajectory.points[i], params.wheel_offset_x, params.wheel_offset_y);
+      trajectory.points[i], params.wheel_offset_x, params.wheel_offset_y, params.chassis_type);
     if (wheel_speed > params.wheel_speed_limit) {
       factors[i] = params.wheel_speed_limit / wheel_speed;
       limited = true;
