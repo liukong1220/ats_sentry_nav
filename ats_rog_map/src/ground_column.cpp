@@ -182,12 +182,35 @@ void GroundColumnGrid::observe(
     bool col_changed = inserted.second;
     if (!inserted.second) {
       auto & existing = inserted.first->second;
-      const bool stale_drifted_floor = is_stale_frame(existing.last_frame) &&
-        std::abs(p[2] - existing.meanZ()) > 0.025 &&
-        (!ground_[i] || p[2] <= ground_[i]->low[2] + config_.surface_max + 0.025);
-      if (stale_drifted_floor) {
+      const bool stale_drifted_bin = is_stale_frame(existing.last_frame) &&
+        std::abs(p[2] - existing.meanZ()) > 0.012;
+      if (stale_drifted_bin) {
         existing = observed;
         col_changed = true;
+        if (ground_[i]) {
+          const int anchor_bin = static_cast<int>(
+            std::floor(ground_[i]->low[2] / config_.voxel_resolution));
+          if (bin == anchor_bin) {
+            const VoxelReturns prev_ground = *ground_[i];
+            ground_[i] = observed;
+            invalidateSupportPlanes3x3(x, y);
+            any_ground_changed = true;
+            // Remove stale ceiling bins from the previous lap shifted into the body band.
+            const double old_ceil_min = prev_ground.low[2] + config_.robot_height - 0.04;
+            const double new_body_min = observed.low[2] + config_.surface_max;
+            const double new_body_max = observed.low[2] + config_.robot_height + 0.06;
+            for (auto cit = column.begin(); cit != column.end(); ) {
+              const auto & cv = cit->second;
+              if (is_stale_frame(cv.last_frame) && cv.low[2] >= old_ceil_min &&
+                cv.low[2] >= new_body_min && cv.low[2] <= new_body_max)
+              {
+                cit = column.erase(cit);
+              } else {
+                ++cit;
+              }
+            }
+          }
+        }
       } else {
         col_changed = extendReturns(existing, observed);
       }
@@ -482,6 +505,41 @@ void GroundColumnGrid::observe(
       merge_support_band(i);
       const int x = static_cast<int>(i % static_cast<std::size_t>(width_));
       const int y = static_cast<int>(i / static_cast<std::size_t>(width_));
+      // Prune stale Z-drifted ceiling ghosts when the column currently has both a
+      // valid ground anchor and a freshly observed overhead ceiling above clearance_gap.
+      {
+        auto & col = columns_[i];
+        double fresh_ceiling_z = std::numeric_limits<double>::infinity();
+        for (const auto & entry : col) {
+          const auto & v = entry.second;
+          if (!is_stale_frame(v.last_frame) &&
+            v.low[2] >= ground_[i]->low[2] + clearance_gap - 0.01)
+          {
+            fresh_ceiling_z = std::min(fresh_ceiling_z, v.low[2]);
+          }
+        }
+        if (std::isfinite(fresh_ceiling_z)) {
+          const double ghost_min_z = ground_[i]->low[2] +
+            std::max(config_.surface_max + 0.06, config_.robot_height - 0.08);
+          const double ghost_max_z = fresh_ceiling_z - 0.005;
+          bool pruned_ghost = false;
+          for (auto it = col.begin(); it != col.end(); ) {
+            const auto & v = it->second;
+            if (is_stale_frame(v.last_frame) &&
+              v.low[2] >= ghost_min_z && v.low[2] <= ghost_max_z)
+            {
+              it = col.erase(it);
+              pruned_ghost = true;
+            } else {
+              ++it;
+            }
+          }
+          if (pruned_ghost) {
+            any_overhead_changed = true;
+            markFrameTouched(i);
+          }
+        }
+      }
       if (!has_obstacle_above(columns_[i], *ground_[i])) {
         enqueue(x, y);
       }

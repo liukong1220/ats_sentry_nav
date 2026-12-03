@@ -602,11 +602,13 @@ bool OdomLayerStore::save(
         save_grid[i] = 0;
       }
     }
+    const bool changed_gaps_pre =
+      fillIsolatedUnknownGaps(save_grid, config_.width, config_.height) > 0U;
     const bool changed_speckles =
       filterIsolatedOccupiedSpeckles(save_grid, config_.width, config_.height) > 0U;
-    const bool changed_gaps =
-      fillIsolatedUnknownGaps(save_grid, config_.width, config_.height) > 0U;
-    if (changed_speckles || changed_gaps) {
+    const bool changed_gaps_post = changed_speckles &&
+      (fillIsolatedUnknownGaps(save_grid, config_.width, config_.height) > 0U);
+    if (changed_gaps_pre || changed_speckles || changed_gaps_post) {
       for (std::size_t i = 0; i < cells_.size(); ++i) {
         if ((pixels[i] == 205U || pixels[i] == 0U) && save_grid[i] == 0) {
           pixels[i] = 254U;
@@ -916,6 +918,8 @@ std::size_t OdomLayerStore::filterIsolatedOccupiedSpeckles(
       component.clear();
       component.emplace_back(sx, sy);
       bool isolated = true;
+      int unknown_touch_count = 0;
+      bool unknown_on_cardinal = false;
       for (std::size_t head = 0U; head < component.size() && isolated; ++head) {
         const auto [cx, cy] = component[head];
         if (cx <= 0 || cy <= 0 || cx >= w - 1 || cy >= h - 1) {
@@ -929,9 +933,13 @@ std::size_t OdomLayerStore::filterIsolatedOccupiedSpeckles(
             const int ny = cy + dy;
             const std::int8_t nv = data[idx(nx, ny)];
             if (nv < 0) {
-              // Touching unknown shadow -> could be the edge of a real obstacle.
-              isolated = false;
-              break;
+              ++unknown_touch_count;
+              if (dx == 0 || dy == 0) {
+                unknown_on_cardinal = true;
+                isolated = false;
+                break;
+              }
+              continue;
             }
             if (nv >= occupied_threshold) {
               bool already = false;
@@ -951,6 +959,14 @@ std::size_t OdomLayerStore::filterIsolatedOccupiedSpeckles(
             }
           }
         }
+      }
+      // Allow a 1-cell speckle whose 4 cardinal neighbors are all free and at most
+      // one diagonal neighbor is an unraycasted unknown pixel; multi-cell components
+      // still require zero unknown contact to avoid eroding real obstacle edges.
+      if (isolated && unknown_touch_count > 0 &&
+        (component.size() > 1U || unknown_on_cardinal || unknown_touch_count > 1))
+      {
+        isolated = false;
       }
       if (isolated) {
         for (const auto & [fx, fy] : component) {

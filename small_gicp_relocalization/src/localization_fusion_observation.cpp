@@ -215,10 +215,25 @@ void LocalizationFusionNode::onObservation(const RelocalizationObservation::Shar
     continuous_band_enabled &&
     raw_delta.translation <= continuous_correction_max_translation_ &&
     raw_delta.yaw <= continuous_correction_max_yaw_;
-  if (in_steady_tracking && within_continuous_band) {
+  if (!has_accepted_observation_ && has_map_to_odom_ && within_continuous_band &&
+    !correction.apply && (raw_delta.translation > 0.0 || raw_delta.yaw > 0.0))
+  {
+    // 首次冷启动确认若相对静态初值存在亚阈值小偏差（例如 0.014 rad 偏航角），
+    // 必须在起步前直接校准，避免乘以 10~25 m 行驶臂长后在远端窄口放大成十几厘米盲区。
+    correction.map_to_odom = candidate_map_to_odom;
+    correction.delta = raw_delta;
+    correction.apply = true;
+    correction.continuous = true;
+    correction.advance_epoch = false;
+  } else if (in_steady_tracking && within_continuous_band) {
+    // 死区同时考核 odom 原点误差与机器人当前位姿处的地图误差，防止小 yaw 漂移在远距离臂长下被死区长期掩盖。
+    const CorrectionDelta robot_pose_delta = correctionDelta(
+      candidate_map_to_odom * (*odom_to_base), map_to_odom_ * (*odom_to_base));
     const bool beyond_deadband =
       (raw_delta.translation > 0.0 &&
        raw_delta.translation >= tracking_filter_config_.deadband_translation) ||
+      (robot_pose_delta.translation > 0.0 &&
+       robot_pose_delta.translation >= tracking_filter_config_.deadband_translation) ||
       (raw_delta.yaw > 0.0 &&
        raw_delta.yaw >= tracking_filter_config_.deadband_yaw);
     if (beyond_deadband) {
@@ -230,7 +245,10 @@ void LocalizationFusionNode::onObservation(const RelocalizationObservation::Shar
         tracking_filter_config_.lpf_alpha_translation,
         tracking_filter_config_.lpf_alpha_yaw);
       const CorrectionDelta remaining = correctionDelta(candidate_map_to_odom, filtered);
+      const CorrectionDelta remaining_robot = correctionDelta(
+        candidate_map_to_odom * (*odom_to_base), filtered * (*odom_to_base));
       if (remaining.translation <= tracking_filter_config_.settle_translation_tolerance &&
+        remaining_robot.translation <= tracking_filter_config_.settle_translation_tolerance &&
         remaining.yaw <= tracking_filter_config_.settle_yaw_tolerance)
       {
         filtered = candidate_map_to_odom;
