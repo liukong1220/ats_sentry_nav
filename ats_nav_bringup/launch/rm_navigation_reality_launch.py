@@ -35,6 +35,8 @@ def generate_launch_description():
     assets_dir = LaunchConfiguration("assets_dir")
     launch_dir = os.path.join(bringup_dir, "launch")
     namespace = LaunchConfiguration("namespace")
+    chassis_type = LaunchConfiguration("chassis_type")
+    chassis_params_file = LaunchConfiguration("chassis_params_file")
     world = LaunchConfiguration("world")
     map_yaml_file = LaunchConfiguration("map")
     prior_pcd_file = LaunchConfiguration("prior_pcd_file")
@@ -66,6 +68,16 @@ def generate_launch_description():
     declarations = [
         DeclareLaunchArgument("use_identified_odometry", default_value=defaults["use_identified_odometry"]),
         DeclareLaunchArgument("namespace", default_value=defaults["namespace"]),
+        DeclareLaunchArgument("chassis_type", default_value=defaults["chassis_type"]),
+        DeclareLaunchArgument(
+            "chassis_params_file",
+            default_value=[
+                assets_dir,
+                TextSubstitution(text="/params/chassis_"),
+                chassis_type,
+                TextSubstitution(text=".yaml"),
+            ],
+        ),
         DeclareLaunchArgument("assets_dir", description="Root-owned maps, PCDs, parameters and RViz assets"),
         DeclareLaunchArgument("world", default_value=defaults["world"]),
         DeclareLaunchArgument(
@@ -168,7 +180,8 @@ def generate_launch_description():
     navigation = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(launch_dir, "bringup_launch.py")),
         launch_arguments={
-            "namespace": namespace, "map": map_yaml_file, "prior_pcd_file": prior_pcd_file,
+            "namespace": namespace, "chassis_type": chassis_type,
+            "chassis_params_file": chassis_params_file, "map": map_yaml_file, "prior_pcd_file": prior_pcd_file,
             "use_sim_time": use_sim_time, "params_file": params_file, "use_respawn": use_respawn,
             "use_robot_state_pub": use_robot_state_pub,
             "launch_small_gicp_relocalization": launch_small_gicp_relocalization,

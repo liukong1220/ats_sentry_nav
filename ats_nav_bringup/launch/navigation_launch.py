@@ -3,7 +3,7 @@ import os
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, SetEnvironmentVariable
+from launch.actions import DeclareLaunchArgument, GroupAction, OpaqueFunction, SetEnvironmentVariable
 from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import IfElseSubstitution, LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
@@ -26,7 +26,10 @@ def generate_launch_description():
     defaults, lidar_mount_cfg = _load_nav_defaults(bringup_dir)
     chassis_height = lidar_mount_cfg["chassis"]["loam_base_frame_height"]
     gimbal_height = lidar_mount_cfg["gimbal"]["loam_base_frame_height"]
+    omni_gimbal_height = lidar_mount_cfg.get("omni_x_gimbal", lidar_mount_cfg["gimbal"])["loam_base_frame_height"]
     namespace = LaunchConfiguration("namespace")
+    chassis_type = LaunchConfiguration("chassis_type")
+    chassis_params_file = LaunchConfiguration("chassis_params_file")
     use_sim_time = LaunchConfiguration("use_sim_time")
     use_identified_odometry = LaunchConfiguration("use_identified_odometry")
     lidar_mount_mode = LaunchConfiguration("lidar_mount_mode")
@@ -60,8 +63,9 @@ def generate_launch_description():
     ])
     loam_base_frame_height = ParameterValue(
         PythonExpression([
-            f"{gimbal_height} if '", lidar_mount_mode,
-            f"'.lower() == 'gimbal' else {chassis_height}",
+            f"{omni_gimbal_height} if ('", lidar_mount_mode, "'.lower() == 'gimbal' and '",
+            chassis_type, f"'.lower() == 'omni_x') else ({gimbal_height} if '", lidar_mount_mode,
+            f"'.lower() == 'gimbal' else {chassis_height})",
         ]),
         value_type=float,
     )
@@ -101,6 +105,8 @@ def generate_launch_description():
         DeclareLaunchArgument("localization_goal_admission_position_step", default_value=defaults["localization_goal_admission_position_step"]),
         DeclareLaunchArgument("use_identified_odometry", default_value=defaults["use_identified_odometry"]),
         DeclareLaunchArgument("namespace", default_value=defaults["namespace"]),
+        DeclareLaunchArgument("chassis_type", default_value=defaults["chassis_type"]),
+        DeclareLaunchArgument("chassis_params_file", default_value=""),
         DeclareLaunchArgument("use_sim_time", default_value=defaults["use_sim_time"]),
         DeclareLaunchArgument("params_file", description="Root-owned node parameter YAML path"),
         DeclareLaunchArgument("use_robot_state_pub", default_value=defaults["use_robot_state_pub"]),
@@ -252,40 +258,46 @@ def generate_launch_description():
         }],
         arguments=["--ros-args", "--log-level", log_level],
     )
-    minco = Node(
-        package="minco_planner", executable="minco_planner_node", name="minco_planner",
-        namespace=namespace, output="screen", respawn=use_respawn, respawn_delay=2.0,
-        parameters=[params_file, {
-            "use_sim_time": use_sim_time,
-            "robot_frame": active_nav_frame,
-            # Admitted endpoint offset + controller error must stay within
-            # the manager's original mapping success region.
-            "goal_admission_position_tolerance": goal_admission_pos_tolerance,
-            "goal_admission_position_step": goal_admission_pos_step,
-        }],
-        arguments=["--ros-args", "--log-level", log_level],
-    )
-    goal_manager = Node(
-        package="ats_goal_manager", executable="ats_goal_manager_node", name="ats_goal_manager",
-        namespace=namespace, output="screen", respawn=use_respawn, respawn_delay=2.0,
-        parameters=[params_file, {
-            "use_sim_time": use_sim_time,
-            "goal_position_tolerance": mapping_tolerance,
-            "require_gimbal_status": require_gimbal_status,
-        }], arguments=["--ros-args", "--log-level", log_level],
-    )
-    mpc = Node(
-        package="ats_swerve_mpc", executable="ats_swerve_mpc_node", name="ats_swerve_mpc",
-        namespace=namespace, output="screen", respawn=use_respawn, respawn_delay=2.0,
-        parameters=[params_file, {
-            "use_sim_time": use_sim_time,
-            "goal_position_tolerance": mapping_control_tolerance,
-            "goal_yaw_tolerance": mapping_yaw_tolerance,
-            "command_topic": mpc_cmd_vel_topic,
-            "execution_command_topic": "/planner/execution_command",
-            "require_gimbal_status": require_gimbal_status,
-        }], arguments=["--ros-args", "--log-level", log_level],
-    )
+    def _make_chassis_aware_nav_nodes(context):
+        cp_file = chassis_params_file.perform(context).strip()
+        base_params = [params_file] + ([cp_file] if cp_file else [])
+        minco_node = Node(
+            package="minco_planner", executable="minco_planner_node", name="minco_planner",
+            namespace=namespace, output="screen", respawn=use_respawn, respawn_delay=2.0,
+            parameters=base_params + [{
+                "use_sim_time": use_sim_time,
+                "robot_frame": active_nav_frame,
+                # Admitted endpoint offset + controller error must stay within
+                # the manager's original mapping success region.
+                "goal_admission_position_tolerance": goal_admission_pos_tolerance,
+                "goal_admission_position_step": goal_admission_pos_step,
+            }],
+            arguments=["--ros-args", "--log-level", log_level],
+        )
+        goal_manager_node = Node(
+            package="ats_goal_manager", executable="ats_goal_manager_node", name="ats_goal_manager",
+            namespace=namespace, output="screen", respawn=use_respawn, respawn_delay=2.0,
+            parameters=base_params + [{
+                "use_sim_time": use_sim_time,
+                "goal_position_tolerance": mapping_tolerance,
+                "require_gimbal_status": require_gimbal_status,
+            }], arguments=["--ros-args", "--log-level", log_level],
+        )
+        mpc_node = Node(
+            package="ats_swerve_mpc", executable="ats_swerve_mpc_node", name="ats_swerve_mpc",
+            namespace=namespace, output="screen", respawn=use_respawn, respawn_delay=2.0,
+            parameters=base_params + [{
+                "use_sim_time": use_sim_time,
+                "goal_position_tolerance": mapping_control_tolerance,
+                "goal_yaw_tolerance": mapping_yaw_tolerance,
+                "command_topic": mpc_cmd_vel_topic,
+                "execution_command_topic": "/planner/execution_command",
+                "require_gimbal_status": require_gimbal_status,
+            }], arguments=["--ros-args", "--log-level", log_level],
+        )
+        return [minco_node, goal_manager_node, mpc_node]
+
+    chassis_aware_nav = OpaqueFunction(function=_make_chassis_aware_nav_nodes)
 
     ld = LaunchDescription()
     ld.add_action(SetEnvironmentVariable("RCUTILS_LOGGING_BUFFERED_STREAM", "1"))
@@ -293,6 +305,6 @@ def generate_launch_description():
     for declaration in declarations:
         ld.add_action(declaration)
     for action in (base_link_tf, fake_yaw_tf, terrain, terrain_ext, loam, scan_generation,
-                   fake_transform, chassis_transform, cmd_vel_arbiter, minco, goal_manager, mpc):
+                   fake_transform, chassis_transform, cmd_vel_arbiter, chassis_aware_nav):
         ld.add_action(action)
     return ld

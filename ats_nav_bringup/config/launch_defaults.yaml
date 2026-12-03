@@ -3,6 +3,7 @@
 
 common:
   namespace: ""
+  chassis_type: "swerve"
   world: "rmuc_2027"
   use_sim_time: "False"
   use_respawn: "False"
@@ -43,3 +44,7 @@ lidar_mount:
   gimbal:
     point_lio_gravity: [0.0, -9.475732, -2.539015]
     loam_base_frame_height: "0.15"
+  # 45° X 型四全向轮右侧 45° 外倾单 Mid360（roll=+pi/4 -> R_x(+45°)^T * [0, 0, -9.81] = [0, -6.936718, -6.936718]）。
+  omni_x_gimbal:
+    point_lio_gravity: [0.0, -6.936718, -6.936718]
+    loam_base_frame_height: "0.18"

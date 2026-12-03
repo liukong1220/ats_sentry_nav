@@ -32,6 +32,7 @@ def generate_launch_description():
     bringup_dir = get_package_share_directory("ats_nav_bringup")
     defaults, lidar_mount_cfg = _load_nav_defaults(bringup_dir)
     namespace = LaunchConfiguration("namespace")
+    chassis_type = LaunchConfiguration("chassis_type")
     map_yaml_file = LaunchConfiguration("map")
     use_sim_time = LaunchConfiguration("use_sim_time")
     use_identified_odometry = LaunchConfiguration("use_identified_odometry")
@@ -55,6 +56,7 @@ def generate_launch_description():
     declarations = [
         DeclareLaunchArgument("use_identified_odometry", default_value=defaults["use_identified_odometry"]),
         DeclareLaunchArgument("namespace", default_value=defaults["namespace"]),
+        DeclareLaunchArgument("chassis_type", default_value=defaults["chassis_type"]),
         DeclareLaunchArgument("map", description="Static map YAML path"),
         DeclareLaunchArgument("use_sim_time", default_value=defaults["use_sim_time"]),
         DeclareLaunchArgument("prior_pcd_file", default_value=""),
@@ -107,7 +109,13 @@ def generate_launch_description():
             raise ValueError(
                 f"lidar_mount_mode must be 'chassis' or 'gimbal', got {mode!r}"
             )
-        gravity = [float(v) for v in lidar_mount_cfg[mode]["point_lio_gravity"]]
+        chassis = chassis_type.perform(context).strip().lower()
+        if chassis not in ("swerve", "omni_x"):
+            raise ValueError(
+                f"chassis_type must be 'swerve' or 'omni_x', got {chassis!r}"
+            )
+        mount_key = "omni_x_gimbal" if (mode == "gimbal" and chassis == "omni_x") else mode
+        gravity = [float(v) for v in lidar_mount_cfg[mount_key]["point_lio_gravity"]]
         return [
             Node(
                 package="point_lio",

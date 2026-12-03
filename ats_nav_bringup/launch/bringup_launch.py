@@ -24,6 +24,8 @@ def generate_launch_description():
     defaults = _load_nav_defaults(bringup_dir)
     launch_dir = os.path.join(bringup_dir, "launch")
     namespace = LaunchConfiguration("namespace")
+    chassis_type = LaunchConfiguration("chassis_type")
+    chassis_params_file = LaunchConfiguration("chassis_params_file")
     map_yaml_file = LaunchConfiguration("map")
     prior_pcd_file = LaunchConfiguration("prior_pcd_file")
     use_sim_time = LaunchConfiguration("use_sim_time")
@@ -50,6 +52,8 @@ def generate_launch_description():
     declarations = [
         DeclareLaunchArgument("use_identified_odometry", default_value=defaults["use_identified_odometry"]),
         DeclareLaunchArgument("namespace", default_value=defaults["namespace"]),
+        DeclareLaunchArgument("chassis_type", default_value=defaults["chassis_type"]),
+        DeclareLaunchArgument("chassis_params_file", default_value=""),
         DeclareLaunchArgument("map", description="Static map YAML path"),
         DeclareLaunchArgument("prior_pcd_file", default_value=""),
         DeclareLaunchArgument("use_sim_time", default_value=defaults["use_sim_time"]),
@@ -109,6 +113,7 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(os.path.join(launch_dir, "localization_launch.py")),
         launch_arguments={
             "namespace": namespace,
+            "chassis_type": chassis_type,
             "map": map_yaml_file,
             "use_sim_time": use_sim_time,
             "prior_pcd_file": prior_pcd_file,
@@ -129,6 +134,8 @@ def generate_launch_description():
             "mapping_mode": slam,
             "use_identified_odometry": use_identified_odometry,
             "namespace": namespace,
+            "chassis_type": chassis_type,
+            "chassis_params_file": chassis_params_file,
             "use_sim_time": use_sim_time,
             "params_file": params_file,
             "use_robot_state_pub": use_robot_state_pub,
