@@ -157,7 +157,8 @@ AtsSwerveMpcNode::RolloutSafetyEvaluation
 AtsSwerveMpcNode::evaluateRolloutFootprintSafety(
     const ats_navigation_interfaces::msg::PlanningMapSnapshot &snapshot,
     const Eigen::Vector3d &snapshot_from_odom,
-    const std::vector<State> &rollout_states) const {
+    const std::vector<State> &rollout_states,
+    double first_step_dt) const {
   RolloutSafetyEvaluation eval;
   if (!rollout_safety_enabled_ || rollout_states.size() < 2U) {
     return eval;
@@ -169,6 +170,8 @@ AtsSwerveMpcNode::evaluateRolloutFootprintSafety(
   const double ct = std::cos(snapshot_from_odom(2));
   const double st = std::sin(snapshot_from_odom(2));
   const double dt = controller_->config().dt;
+  const double dt0 =
+      (std::isfinite(first_step_dt) && first_step_dt > 0.0) ? first_step_dt : dt;
 
   const auto evalPoseClearance = [&](const State &state_odom,
                                      bool &center_free) -> double {
@@ -213,11 +216,13 @@ AtsSwerveMpcNode::evaluateRolloutFootprintSafety(
   const int max_steps = std::min(
       static_cast<int>(rollout_states.size()) - 1,
       std::max(
-          1, static_cast<int>(std::ceil(rollout_slowdown_horizon_sec_ /
-                                        std::max(1e-3, dt)))));
+          1, static_cast<int>(std::ceil(
+                 std::max(0.0, rollout_slowdown_horizon_sec_ - dt0) /
+                 std::max(1e-3, dt))) +
+                 1));
 
   for (int step = 1; step <= max_steps; ++step) {
-    const double t_sec = static_cast<double>(step) * dt;
+    const double t_sec = dt0 + static_cast<double>(step - 1) * dt;
     bool center_free = true;
     const double clearance = evalPoseClearance(
         rollout_states[static_cast<std::size_t>(step)], center_free);
@@ -467,8 +472,8 @@ bool AtsSwerveMpcNode::solveSqpRti(
       Control prev_u = snapshot.last_control_before_solve;
       for (int step = 0; step < qp_problem_buffer_.horizon; ++step) {
         const std::size_t idx = static_cast<std::size_t>(step);
-        const double sdt =
-            step == 0 ? snapshot.first_step_dt : controller_->config().dt;
+        const double sdt = Se2Model::controlTransitionDt(
+            step, snapshot.first_step_dt, controller_->config().dt);
         nominal_controls[idx] = controller_->clampStepIncrement(
             candidate.controls[idx], prev_u, sdt);
         prev_u = nominal_controls[idx];
@@ -495,7 +500,8 @@ bool AtsSwerveMpcNode::solveSqpRti(
 
   if (candidate.valid && map_snapshot != nullptr) {
     rollout_safety = evaluateRolloutFootprintSafety(
-        *map_snapshot, snapshot_from_odom, candidate.states);
+        *map_snapshot, snapshot_from_odom, candidate.states,
+        snapshot.first_step_dt);
   }
 
   LtvQpCandidateSafety safety;

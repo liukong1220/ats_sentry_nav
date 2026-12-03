@@ -322,6 +322,19 @@ Se2MpcConfig AtsSwerveMpcNode::loadConfig() {
   config.max_ax = declare_parameter<double>("max_ax", config.max_ax);
   config.max_ay = declare_parameter<double>("max_ay", config.max_ay);
   config.max_awz = declare_parameter<double>("max_awz", config.max_awz);
+  const std::string chassis_type_str =
+      declare_parameter<std::string>("chassis_type", "swerve");
+  if (chassis_type_str == "omni_x") {
+    config.chassis_type = ChassisType::kOmniX;
+  } else {
+    if (chassis_type_str != "swerve") {
+      RCLCPP_WARN(
+          get_logger(),
+          "【底盘参数告警】未知 chassis_type='%s'，已回退为 'swerve'。",
+          chassis_type_str.c_str());
+    }
+    config.chassis_type = ChassisType::kSwerve;
+  }
   config.wheel_base_x =
       declare_parameter<double>("wheel_base_x", config.wheel_base_x);
   config.wheel_base_y =
@@ -329,15 +342,15 @@ Se2MpcConfig AtsSwerveMpcNode::loadConfig() {
   const double wheel_radius =
       std::max(1e-6, declare_parameter<double>("wheel_radius", 0.0425));
   const double drive_gear_ratio =
-      std::max(1e-6, declare_parameter<double>("drive_gear_ratio", 1.0));
+      std::max(1e-6, declare_parameter<double>("drive_gear_ratio", 13.3));
   const double steer_gear_ratio =
       std::max(1e-6, declare_parameter<double>("steer_gear_ratio", 1.0));
   const double motor_max_rpm =
-      std::max(0.0, declare_parameter<double>("motor_max_rpm", 450.0));
+      std::max(0.0, declare_parameter<double>("motor_max_rpm", 9006.0));
   const double steer_max_rpm =
-      std::max(0.0, declare_parameter<double>("steer_max_rpm", 120.0));
+      std::max(0.0, declare_parameter<double>("steer_max_rpm", 132.0));
   const double actuator_redundancy =
-      std::max(1.0, declare_parameter<double>("actuator_redundancy", 1.2));
+      std::max(1.0, declare_parameter<double>("actuator_redundancy", 1.0));
   constexpr double kRpmToRadiansPerSecond = 2.0 * 3.14159265358979323846 / 60.0;
   const double raw_wheel_speed =
       wheel_radius * motor_max_rpm * kRpmToRadiansPerSecond / drive_gear_ratio;
@@ -348,15 +361,16 @@ Se2MpcConfig AtsSwerveMpcNode::loadConfig() {
   config.max_wheel_speed = declare_parameter<double>(
       "max_wheel_speed", conservative_wheel_speed);
   config.max_wheel_acceleration = declare_parameter<double>(
-      "max_wheel_acceleration", 2.0);
+      "max_wheel_acceleration", 16.0);
   config.max_steer_rate =
       declare_parameter<double>("max_steer_rate", conservative_steer_rate);
   RCLCPP_INFO(
       get_logger(),
-      "【动力学参数】驱动轮：轮径 %.4f m、电机上限 %.0f rpm、减速比 %.2f → "
+      "【动力学参数】底盘构型=%s，驱动轮：轮径 %.4f m、电机上限 %.0f rpm、减速比 %.2f → "
       "理论轮速 %.3f m/s，按冗余系数 %.2f 降额 %.3f m/s，最终生效 %.3f m/s；"
       "转向：电机上限 %.0f rpm、减速比 %.2f → 理论 %.3f rad/s，"
       "降额 %.3f rad/s，最终生效 %.3f rad/s。",
+      isOmniXChassis(config) ? "omni_x" : "swerve",
       wheel_radius, motor_max_rpm, drive_gear_ratio, raw_wheel_speed,
       actuator_redundancy, conservative_wheel_speed, config.max_wheel_speed,
       steer_max_rpm, steer_gear_ratio, raw_steer_rate, conservative_steer_rate,

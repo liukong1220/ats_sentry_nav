@@ -677,8 +677,9 @@ bool LtvQpBuilder::build(
           ? esdf_config.max_slack_m
           : 0.0;
 
+  const bool is_omni_x = isOmniXChassis(config);
   ZeroSpeedGuard guard(guard_config);
-  {
+  if (!is_omni_x) {
     std::array<double, 4> init_speeds{};
     for (std::size_t w = 0; w < 4; ++w) {
       init_speeds[w] = (wheel_m[w] * last_control).norm();
@@ -686,13 +687,26 @@ bool LtvQpBuilder::build(
     guard.update(init_speeds);
   }
 
-  // 2. Per-step dynamics, rotating-frame delta cost & accel, octagon wheel disk, wheel rate, ESDF
+  constexpr double kInvSqrt2 = 0.70710678118654752440;
+  const double r_omni = std::hypot(std::max(0.0, config.wheel_base_x),
+                                   std::max(0.0, config.wheel_base_y));
+  const std::array<Eigen::RowVector3d, 4> omni_rows{{
+      Eigen::RowVector3d(-kInvSqrt2, kInvSqrt2, r_omni),
+      Eigen::RowVector3d(-kInvSqrt2, -kInvSqrt2, r_omni),
+      Eigen::RowVector3d(kInvSqrt2, -kInvSqrt2, r_omni),
+      Eigen::RowVector3d(kInvSqrt2, kInvSqrt2, r_omni),
+  }};
+
+  // 2. Per-step dynamics, rotating-frame delta cost & accel, wheel envelope, ESDF
   for (int step = 0; step < config.horizon; ++step) {
     const std::size_t idx = static_cast<std::size_t>(step);
     const auto &ss = problem.slots.states[idx];
     const auto &ss_next = problem.slots.states[idx + 1];
     const auto &cs = problem.slots.controls[idx];
-    const double step_dt = step == 0 ? effective_first_dt : config.dt;
+    const double dyn_dt =
+        Se2Model::horizonStepDt(step, effective_first_dt, config.dt);
+    const double step_dt =
+        Se2Model::controlTransitionDt(step, effective_first_dt, config.dt);
     const Control &u_nom = nominal_controls[idx];
     const Control &u_prev =
         step == 0 ? last_control : nominal_controls[idx - 1];
@@ -702,7 +716,7 @@ bool LtvQpBuilder::build(
     Matrix3 b_curr;
     Matrix3 b_prev;
     Se2Model::jacobiansWithLag(nominal_states[idx], u_nom, u_prev, step_dt,
-                               config.dt, config.actuator_lag_tau_sec, a_mat,
+                               dyn_dt, config.actuator_lag_tau_sec, a_mat,
                                b_curr, b_prev);
     for (int r = 0; r < 3; ++r) {
       for (int c = 0; c < 3; ++c) {
@@ -720,7 +734,7 @@ bool LtvQpBuilder::build(
       }
     }
     const State f_nom = Se2Model::dynamicsWithLag(
-        nominal_states[idx], u_nom, u_prev, step_dt, config.dt,
+        nominal_states[idx], u_nom, u_prev, step_dt, dyn_dt,
         config.actuator_lag_tau_sec);
     const State dyn_res =
         Se2Model::stateDifference(f_nom, nominal_states[idx + 1]);
@@ -770,27 +784,24 @@ bool LtvQpBuilder::build(
           std::max(0.0, max_delta(a) - nom_delta(a));
     }
 
-    // 2c. Exact 8-row symmetric four-wheel octagon outer envelope on u_k
+    // 2c. Wheel speed constraints on u_k (same 8-row fixed CSC pattern):
+    //     - omni_x: exact 4-wheel linear constraints |h_w^T u_k| <= max_wheel_speed (rows 0..3; rows 4..7 inactive)
+    //     - swerve: exact 8-row symmetric four-wheel octagon outer envelope
     const int oct_row = wheel_oct_base + 8 * step;
-    const double half_x = std::max(0.0, config.wheel_base_x);
-    const double half_y = std::max(0.0, config.wheel_base_y);
-    for (int m = 0; m < 4; ++m) {
-      const double c_n = oct_cos[static_cast<std::size_t>(m)];
-      const double s_n = oct_sin[static_cast<std::size_t>(m)];
-      const double gamma_max = std::abs(c_n) * half_y + std::abs(s_n) * half_x;
-      for (int sgn_idx = 0; sgn_idx < 2; ++sgn_idx) {
-        const int r_idx = 2 * m + sgn_idx;
-        if (wheel_speed_active) {
-          const double gamma = sgn_idx == 0 ? gamma_max : -gamma_max;
-          const Eigen::RowVector3d h(c_n, s_n, gamma);
+    if (is_omni_x) {
+      for (int r_idx = 0; r_idx < 8; ++r_idx) {
+        if (wheel_speed_active && r_idx < 4) {
+          const auto &h = omni_rows[static_cast<std::size_t>(r_idx)];
           for (int c = 0; c < 3; ++c) {
             problem.constraint_values[static_cast<std::size_t>(
                 cs.a_wheel_oct[static_cast<std::size_t>(r_idx)]
                               [static_cast<std::size_t>(c)])] = h(c);
           }
           const double w_nom = h.dot(u_nom);
-          problem.lower(oct_row + r_idx) = std::min(0.0, -oct_radius - w_nom);
-          problem.upper(oct_row + r_idx) = std::max(0.0, oct_radius - w_nom);
+          problem.lower(oct_row + r_idx) =
+              std::min(0.0, -config.max_wheel_speed - w_nom);
+          problem.upper(oct_row + r_idx) =
+              std::max(0.0, config.max_wheel_speed - w_nom);
         } else {
           for (int c = 0; c < 3; ++c) {
             problem.constraint_values[static_cast<std::size_t>(
@@ -801,22 +812,52 @@ bool LtvQpBuilder::build(
           problem.upper(oct_row + r_idx) = 1.0;
         }
       }
-    }
+      problem.angle_rate_linearization_valid = {true, true, true, true};
+    } else {
+      const double half_x = std::max(0.0, config.wheel_base_x);
+      const double half_y = std::max(0.0, config.wheel_base_y);
+      for (int m = 0; m < 4; ++m) {
+        const double c_n = oct_cos[static_cast<std::size_t>(m)];
+        const double s_n = oct_sin[static_cast<std::size_t>(m)];
+        const double gamma_max = std::abs(c_n) * half_y + std::abs(s_n) * half_x;
+        for (int sgn_idx = 0; sgn_idx < 2; ++sgn_idx) {
+          const int r_idx = 2 * m + sgn_idx;
+          if (wheel_speed_active) {
+            const double gamma = sgn_idx == 0 ? gamma_max : -gamma_max;
+            const Eigen::RowVector3d h(c_n, s_n, gamma);
+            for (int c = 0; c < 3; ++c) {
+              problem.constraint_values[static_cast<std::size_t>(
+                  cs.a_wheel_oct[static_cast<std::size_t>(r_idx)]
+                                [static_cast<std::size_t>(c)])] = h(c);
+            }
+            const double w_nom = h.dot(u_nom);
+            problem.lower(oct_row + r_idx) = std::min(0.0, -oct_radius - w_nom);
+            problem.upper(oct_row + r_idx) = std::max(0.0, oct_radius - w_nom);
+          } else {
+            for (int c = 0; c < 3; ++c) {
+              problem.constraint_values[static_cast<std::size_t>(
+                  cs.a_wheel_oct[static_cast<std::size_t>(r_idx)]
+                                [static_cast<std::size_t>(c)])] = 0.0;
+            }
+            problem.lower(oct_row + r_idx) = -1.0;
+            problem.upper(oct_row + r_idx) = 1.0;
+          }
+        }
+      }
 
-    // 2d. ZeroSpeedGuard state tracking (exact nonlinear four-wheel rolling-accel
-    //     & steer-rate constraints are enforced during primal projection & audit,
-    //     avoiding LICQ rank deficiency against rotating-frame body_accel rows).
-    std::array<double, 4> curr_speeds{};
-    for (int w = 0; w < 4; ++w) {
-      const auto &mw = wheel_m[static_cast<std::size_t>(w)];
-      const double s_curr = (mw * u_nom).norm();
-      const double s_prev = (mw * u_prev).norm();
-      curr_speeds[static_cast<std::size_t>(w)] = s_curr;
-      problem.angle_rate_linearization_valid[static_cast<std::size_t>(w)] =
-          guard.angleConstraintDefined(s_prev, s_curr);
+      // 2d. ZeroSpeedGuard state tracking (swerve only; omni_x has no steering angle)
+      std::array<double, 4> curr_speeds{};
+      for (int w = 0; w < 4; ++w) {
+        const auto &mw = wheel_m[static_cast<std::size_t>(w)];
+        const double s_curr = (mw * u_nom).norm();
+        const double s_prev = (mw * u_prev).norm();
+        curr_speeds[static_cast<std::size_t>(w)] = s_curr;
+        problem.angle_rate_linearization_valid[static_cast<std::size_t>(w)] =
+            guard.angleConstraintDefined(s_prev, s_curr);
+      }
+      problem.zero_speed_guard_active =
+          problem.zero_speed_guard_active || guard.update(curr_speeds);
     }
-    problem.zero_speed_guard_active =
-        problem.zero_speed_guard_active || guard.update(curr_speeds);
 
     // 2e. Linearized ESDF safety corridor on state x_{step+1} with non-negative slack
     const int esdf_row = esdf_base + step;

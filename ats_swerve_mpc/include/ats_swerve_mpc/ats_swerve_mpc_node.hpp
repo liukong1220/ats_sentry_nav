@@ -101,7 +101,8 @@ private:
   RolloutSafetyEvaluation evaluateRolloutFootprintSafety(
       const ats_navigation_interfaces::msg::PlanningMapSnapshot &snapshot,
       const Eigen::Vector3d &snapshot_from_odom,
-      const std::vector<State> &rollout_states) const;
+      const std::vector<State> &rollout_states,
+      double first_step_dt) const;
   State advanceStateThroughCommandDelay(const State &measured_state,
                                         double now_sec,
                                         double rotation_delay) const;

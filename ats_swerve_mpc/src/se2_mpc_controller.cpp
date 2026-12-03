@@ -67,39 +67,6 @@ Control clampToBox(const Control &u, const Control &box_lo, const Control &box_h
   return out;
 }
 
-/**
- * @brief 检查控制量的多步可持续可行性（持久可行域/viability）：
- *        高速平移同时高速自旋时，四舵轮在惯性直行滑行下的向心滚速加速度
- *        a_cent = (v_lin * r_max * wz^2) / hypot(v_lin, r_max * |wz|) 不得超过单轮驱动加速度上限，
- *        且旋转不变轮速上界 v_lin + r_max * |wz| <= max_wheel_speed，
- *        防止预测时域某一步进入“下一步在旋转系加速度盒内无可行轮速增量”的死胡同。
- *        纯直线高速（wz=0）与纯原地自旋（v_lin=0）均零受限。
- */
-bool isPersistentlyViable(const Control &u, const Se2MpcConfig &config) {
-  const double r_max =
-      std::hypot(std::max(0.0, config.wheel_base_x), std::max(0.0, config.wheel_base_y));
-  if (r_max <= 1e-6) {
-    return true;
-  }
-  const double v_lin = std::hypot(u(0), u(1));
-  const double w = std::abs(u(2));
-  if (v_lin <= 1e-6 || w <= 1e-6) {
-    return true;
-  }
-  const double rw = r_max * w;
-  if (config.max_wheel_acceleration > 1e-6) {
-    const double a_cent = (v_lin * rw * w) / std::hypot(v_lin, rw);
-    if (a_cent > 0.90 * config.max_wheel_acceleration) {
-      return false;
-    }
-  }
-  if (config.max_wheel_speed > 1e-6 &&
-      (v_lin + rw) > config.max_wheel_speed + 1e-9) {
-    return false;
-  }
-  return true;
-}
-
 }  // namespace
 
 /** @brief 只把 yaw 前推 yaw_rate * delay / 2；无补偿量时原样返回以保持逐位一致。 */
@@ -161,13 +128,15 @@ Eigen::Matrix3d Se2MpcController::stateCostMatrix(
     return weight;
   }
   // 全向自旋底盘（小陀螺）的轨迹切向由世界系参考线速度决定，不能直接用自旋中的车体 yaw。
-  const double ref_yaw = reference.state(2);
-  const double cy = std::cos(ref_yaw);
-  const double sy = std::sin(ref_yaw);
-  const double vw_x =
-      cy * reference.control(0) - sy * reference.control(1);
-  const double vw_y =
-      sy * reference.control(0) + cy * reference.control(1);
+  double vw_x = reference.world_velocity(0);
+  double vw_y = reference.world_velocity(1);
+  if (vw_x * vw_x + vw_y * vw_y <= 1e-12) {
+    const double ref_yaw = reference.state(2);
+    const double cy = std::cos(ref_yaw);
+    const double sy = std::sin(ref_yaw);
+    vw_x = cy * reference.control(0) - sy * reference.control(1);
+    vw_y = sy * reference.control(0) + cy * reference.control(1);
+  }
   const double speed = std::hypot(vw_x, vw_y);
   if (speed <= 0.05) {
     // 原地转向（含窄洞口 180° 掉头）无沿迹/横迹之分，XY 全向均按高横迹权重锁定转轴，
@@ -222,7 +191,8 @@ std::vector<Control> Se2MpcController::buildNominalControls(
   first_step_increment_limited_ = false;
   initializeControls(references, last_control, effective_first_dt);
   std::vector<Control> nominal = warm_controls_;
-  if (octagon_wheel_clamp && config_.max_wheel_speed > 1e-6) {
+  if (octagon_wheel_clamp && !isOmniXChassis(config_) &&
+      config_.max_wheel_speed > 1e-6) {
     Control previous = last_control;
     for (int step = 0; step < config_.horizon; ++step) {
       const std::size_t idx = static_cast<std::size_t>(step);
@@ -235,7 +205,8 @@ std::vector<Control> Se2MpcController::buildNominalControls(
           first_step_saturation_.wheel = true;
         }
       }
-      const double step_dt = step == 0 ? effective_first_dt : config_.dt;
+      const double step_dt =
+          Se2Model::controlTransitionDt(step, effective_first_dt, config_.dt);
       SaturationReport step_sat;
       bool step_inc = false;
       candidate = clampIncrement(candidate, previous, step_dt, &step_sat, &step_inc);
@@ -359,6 +330,13 @@ Control Se2MpcController::clampControl(const Control &control,
  *       等于把执行器边界整体关闭——属于"仿真通过实车超速"的典型来源。
  */
 double Se2MpcController::maxModuleSpeed(const Control &control) const {
+  if (isOmniXChassis(config_)) {
+    double maximum = 0.0;
+    for (const double speed : omniXWheelSpeeds(control, config_)) {
+      maximum = std::max(maximum, std::abs(speed));
+    }
+    return maximum;
+  }
   double maximum = 0.0;
   for (const auto &velocity : moduleVelocities(control)) {
     maximum = std::max(maximum, velocity.norm());
@@ -403,9 +381,25 @@ Se2MpcController::moduleVelocities(const Control &control) const {
  */
 bool Se2MpcController::moduleIncrementFeasible(
     const Control &candidate, const Control &previous, double step_dt) const {
+  const double max_speed_delta = config_.max_wheel_acceleration * step_dt;
+  if (isOmniXChassis(config_)) {
+    const auto cand_speeds = omniXWheelSpeeds(candidate, config_);
+    const auto prev_speeds = omniXWheelSpeeds(previous, config_);
+    for (std::size_t index = 0; index < cand_speeds.size(); ++index) {
+      if (config_.max_wheel_speed > 1e-6 &&
+          std::abs(cand_speeds[index]) > config_.max_wheel_speed + 1e-9) {
+        return false;
+      }
+      if (config_.max_wheel_acceleration > 1e-6 &&
+          std::abs(cand_speeds[index] - prev_speeds[index]) >
+              max_speed_delta + 1e-9) {
+        return false;
+      }
+    }
+    return true;
+  }
   const auto candidate_velocities = moduleVelocities(candidate);
   const auto previous_velocities = moduleVelocities(previous);
-  const double max_speed_delta = config_.max_wheel_acceleration * step_dt;
   const double max_steer_delta = config_.max_steer_rate * step_dt;
   constexpr double kSteerAngleMinSpeed = 0.01;  // 与 ZeroSpeedGuardConfig::enter_threshold 对齐
   for (std::size_t index = 0; index < candidate_velocities.size(); ++index) {
@@ -490,11 +484,10 @@ Control Se2MpcController::clampIncrement(const Control &target,
   }
 
   const auto isStrictlyAdmissible = [this, &previous, step_dt](const Control &u) {
-    return moduleIncrementFeasible(u, previous, step_dt) &&
-           isPersistentlyViable(u, config_);
+    return moduleIncrementFeasible(u, previous, step_dt);
   };
 
-  // 快速路径：盒内目标直接满足全部模块增量与可持续可行性。
+  // 快速路径：盒内目标直接满足全部模块增量约束。
   if (isStrictlyAdmissible(box_target)) {
     return box_target;
   }
@@ -515,13 +508,27 @@ Control Se2MpcController::clampIncrement(const Control &target,
 
   // 计算单点模块级违约量（仅在极罕见回退选优时使用）。
   const auto previous_velocities = moduleVelocities(previous);
-  const auto moduleViolation = [this, &previous_velocities,
+  const auto prev_omni_speeds = omniXWheelSpeeds(previous, config_);
+  const auto moduleViolation = [this, &previous_velocities, &prev_omni_speeds,
                                 step_dt](const Control &cand) -> double {
-    const auto cand_vel = moduleVelocities(cand);
     const double max_speed_delta = config_.max_wheel_acceleration * step_dt;
+    double viol = 0.0;
+    if (isOmniXChassis(config_)) {
+      const auto cand_omni = omniXWheelSpeeds(cand, config_);
+      for (std::size_t i = 0; i < cand_omni.size(); ++i) {
+        if (config_.max_wheel_speed > 1e-6) {
+          viol = std::max(viol, std::abs(cand_omni[i]) - config_.max_wheel_speed);
+        }
+        if (config_.max_wheel_acceleration > 1e-6) {
+          viol = std::max(
+              viol, std::abs(cand_omni[i] - prev_omni_speeds[i]) - max_speed_delta);
+        }
+      }
+      return viol;
+    }
+    const auto cand_vel = moduleVelocities(cand);
     const double max_steer_delta = config_.max_steer_rate * step_dt;
     constexpr double kSteerAngleMinSpeed = 0.01;
-    double viol = 0.0;
     for (std::size_t i = 0; i < cand_vel.size(); ++i) {
       const double cs = cand_vel[i].norm();
       const double ps = previous_velocities[i].norm();
@@ -687,7 +694,8 @@ void Se2MpcController::initializeControls(
     SaturationReport *report = step == 0 ? &first_step_saturation_ : nullptr;
     bool *increment_limited =
         step == 0 ? &first_step_increment_limited_ : nullptr;
-    const double step_dt = step == 0 ? first_step_dt : config_.dt;
+    const double step_dt =
+        Se2Model::controlTransitionDt(step, first_step_dt, config_.dt);
     warm_controls_[static_cast<std::size_t>(step)] =
         clampIncrement(seed, previous, step_dt, report, increment_limited);
     previous = warm_controls_[static_cast<std::size_t>(step)];

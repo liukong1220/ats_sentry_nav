@@ -205,24 +205,41 @@ void Se2Model::jacobiansWithLag(const State &state, const Control &control,
       rotateControlLinearJacobian(previous_control, previous_carry_dt);
 }
 
+double Se2Model::horizonStepDt(int step, double first_step_dt, double dt) {
+  const double effective_first_dt =
+      (std::isfinite(first_step_dt) && first_step_dt > 0.0) ? first_step_dt
+                                                            : dt;
+  return step == 0 ? effective_first_dt : dt;
+}
+
+double Se2Model::controlTransitionDt(int step, double first_step_dt,
+                                     double dt) {
+  const double effective_first_dt =
+      (std::isfinite(first_step_dt) && first_step_dt > 0.0) ? first_step_dt
+                                                            : dt;
+  if (step == 0) {
+    return effective_first_dt;
+  }
+  if (step == 1) {
+    return 0.5 * (effective_first_dt + dt);
+  }
+  return dt;
+}
+
 std::vector<State> Se2Model::rolloutWithLag(
     const State &initial, const std::vector<Control> &controls,
     const Control &last_control, double first_step_dt, double dt,
     double lag_tau_sec) {
-  if (!std::isfinite(lag_tau_sec) || lag_tau_sec <= 1e-6) {
-    return Se2Model(dt).rollout(initial, controls);
-  }
-  const double effective_first_dt =
-      (std::isfinite(first_step_dt) && first_step_dt > 0.0) ? first_step_dt
-                                                            : dt;
   std::vector<State> states;
   states.reserve(controls.size() + 1);
   states.push_back(initial);
   Control previous = last_control;
   for (std::size_t index = 0; index < controls.size(); ++index) {
-    const double carry_dt = index == 0 ? effective_first_dt : dt;
+    const int step = static_cast<int>(index);
+    const double dyn_dt = horizonStepDt(step, first_step_dt, dt);
+    const double carry_dt = controlTransitionDt(step, first_step_dt, dt);
     states.push_back(dynamicsWithLag(states.back(), controls[index], previous,
-                                     carry_dt, dt, lag_tau_sec));
+                                     carry_dt, dyn_dt, lag_tau_sec));
     previous = controls[index];
   }
   return states;

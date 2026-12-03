@@ -71,6 +71,29 @@ void AtsSwerveMpcNode::onControlTimer() {
     publishZeroCommandForFailure("里程计不可用");
     return;
   }
+  const double nominal_control_period = 1.0 / std::max(1.0, control_rate_hz_);
+  const double max_step_dt = std::max(
+      controller_->config().dt, 2.0 * nominal_control_period);
+  const bool use_ros_clock = get_clock()->ros_time_is_active();
+  const rclcpp::Time update_stamp =
+      use_ros_clock ? now() : rclcpp::Time(0, 0, get_clock()->get_clock_type());
+  double preview_first_step_dt = nominal_control_period;
+  if (use_ros_clock) {
+    if (last_control_update_stamp_) {
+      const auto elapsed_ns =
+          (update_stamp - *last_control_update_stamp_).nanoseconds();
+      if (elapsed_ns > 0) {
+        preview_first_step_dt = std::clamp(
+            static_cast<double>(elapsed_ns) * 1e-9, 1e-3, max_step_dt);
+      }
+    }
+  } else if (last_control_update_steady_) {
+    const double elapsed_s = std::chrono::duration<double>(
+        cycle_start - *last_control_update_steady_).count();
+    if (std::isfinite(elapsed_s) && elapsed_s > 0.0) {
+      preview_first_step_dt = std::clamp(elapsed_s, 1e-3, max_step_dt);
+    }
+  }
   // 3. 获取目标、投影、参考序列
   State goal = State::Zero();
   TrajectoryProjection projection;
@@ -103,7 +126,7 @@ void AtsSwerveMpcNode::onControlTimer() {
     remaining_translation = trajectory_tracker_.remainingTranslation(projection);
     references = trajectory_tracker_.buildHorizon(
         projection, controller_->config().horizon, controller_->config().dt,
-        last_rollout_horizon_scale_);
+        last_rollout_horizon_scale_, preview_first_step_dt);
     trajectory_expired =
         trajectory_deadline_.nanoseconds() > 0 && now() > trajectory_deadline_;
   }
@@ -124,15 +147,11 @@ void AtsSwerveMpcNode::onControlTimer() {
     publishZeroCommandForFailure(nullptr);
     return;
   }
-  const double nominal_control_period = 1.0 / std::max(1.0, control_rate_hz_);
-  const double max_step_dt = std::max(
-      controller_->config().dt, 2.0 * nominal_control_period);
   double actual_step_dt = nominal_control_period;
-  const bool first_active_cycle = get_clock()->ros_time_is_active()
+  const bool first_active_cycle = use_ros_clock
       ? !last_control_update_stamp_.has_value()
       : !last_control_update_steady_.has_value();
-  if (get_clock()->ros_time_is_active()) {
-    const auto update_stamp = now();
+  if (use_ros_clock) {
     if (last_control_update_stamp_) {
       const auto elapsed_ns = (update_stamp - *last_control_update_stamp_).nanoseconds();
       if (elapsed_ns < 0) {
@@ -720,7 +739,7 @@ void AtsSwerveMpcNode::validateDynamicsParameters(
                   worst_case / config.max_wheel_speed);
     }
   }
-  if (config.max_steer_rate <= 1e-6) {
+  if (!isOmniXChassis(config) && config.max_steer_rate <= 1e-6) {
     RCLCPP_WARN(get_logger(),
                 "【动力学参数越界】舵轮最大转向角速度 max_steer_rate=%.3f rad/s "
                 "未配置，舵角速率约束失效，急转向时可能要求舵轮瞬间掉头。",

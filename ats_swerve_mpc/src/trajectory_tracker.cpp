@@ -339,7 +339,7 @@ double TrajectoryTracker::progressScale(double cross_track_error) const
 //构建预测参考序列：根据给定时间沿轨迹采样参考状态和控制量，返回采样结果，包括状态和控制量
 std::vector<Se2Reference> TrajectoryTracker::buildHorizon(
   const TrajectoryProjection & projection, int horizon, double dt,
-  double external_speed_scale) const
+  double external_speed_scale, double first_step_dt) const
 {
   if (!projection.valid || horizon <= 0 || dt <= 0.0) {
     return {};
@@ -351,14 +351,20 @@ std::vector<Se2Reference> TrajectoryTracker::buildHorizon(
                          : 1.0;
   const double scale = std::min(progressScale(projection.cross_track_error), ext);
   const double start_time = projection.time + config_.command_latency_compensation * scale;
+  const double dt0 =
+    (std::isfinite(first_step_dt) && first_step_dt > 0.0) ? first_step_dt : dt;
   std::vector<Se2Reference> references;
   references.reserve(static_cast<std::size_t>(horizon + 1));
   for (int step = 0; step <= horizon; ++step) {
+    const double t_offset = step == 0 ? 0.0 : (dt0 + static_cast<double>(step - 1) * dt);
+    const double step_interval =
+      step < horizon ? (step == 0 ? dt0 : dt) : 0.0;
     Se2Reference reference;
-    if (!sampleReference(start_time + step * dt * scale, reference)) {
+    if (!sampleReference(start_time + t_offset * scale, reference, step_interval * scale)) {
       return {};
     }
     reference.control *= scale;
+    reference.world_velocity *= scale;
     reference.world_acceleration *= (scale * scale);
     references.push_back(reference);
   }
@@ -366,7 +372,8 @@ std::vector<Se2Reference> TrajectoryTracker::buildHorizon(
 }
 
 //单点采样：根据给定时间沿轨迹采样参考状态和控制量，返回采样结果，包括状态和控制量
-bool TrajectoryTracker::sampleReference(double time, Se2Reference & reference) const
+bool TrajectoryTracker::sampleReference(
+  double time, Se2Reference & reference, double step_dt) const
 {
   if (trajectory_.empty()) {
     return false;
@@ -374,6 +381,7 @@ bool TrajectoryTracker::sampleReference(double time, Se2Reference & reference) c
   if (time >= trajectory_.back().time) {
     reference.state = trajectory_.back().state;
     reference.control.setZero();
+    reference.world_velocity.setZero();
     reference.world_acceleration.setZero();
     return true;
   }
@@ -413,11 +421,28 @@ bool TrajectoryTracker::sampleReference(double time, Se2Reference & reference) c
     reference.world_acceleration.setZero();
     yaw_rate = normalizeAngle(second.state(2) - first.state(2)) / duration;
   }
-  // MINCO 速度在世界系，MPC 控制量必须转换为当前车体系 [vx, vy, wz]。
-  const double cosine = std::cos(reference.state(2));
-  const double sine = std::sin(reference.state(2));
-  reference.control(0) = cosine * world_velocity.x() + sine * world_velocity.y();
-  reference.control(1) = -sine * world_velocity.x() + cosine * world_velocity.y();
+  reference.world_velocity = world_velocity;
+  // MINCO 速度在世界系，MPC 的 SE(2) 解析 ZOH 动力学按步中点偏航
+  // psi_mid = psi_k + 0.5 * wz * step_dt 且缩放 sinc(0.5 * wz * step_dt) 积分。
+  // 此处精确求逆，彻底消除自旋平移时的大步长 ZOH 相位横偏。
+  double transform_yaw = reference.state(2);
+  double inv_sinc = 1.0;
+  if (std::isfinite(step_dt) && step_dt > 1e-6 && std::abs(yaw_rate) > 1e-6) {
+    const double half_theta = 0.5 * yaw_rate * step_dt;
+    transform_yaw = normalizeAngle(reference.state(2) + half_theta);
+    double sinc_half = 1.0;
+    if (std::abs(half_theta) < 1e-4) {
+      const double a2 = half_theta * half_theta;
+      sinc_half = 1.0 - a2 / 6.0 + (a2 * a2) / 120.0;
+    } else {
+      sinc_half = std::sin(half_theta) / half_theta;
+    }
+    inv_sinc = 1.0 / std::max(0.5, sinc_half);
+  }
+  const double cosine = std::cos(transform_yaw);
+  const double sine = std::sin(transform_yaw);
+  reference.control(0) = inv_sinc * (cosine * world_velocity.x() + sine * world_velocity.y());
+  reference.control(1) = inv_sinc * (-sine * world_velocity.x() + cosine * world_velocity.y());
   reference.control(2) = yaw_rate;
   return true;
 }

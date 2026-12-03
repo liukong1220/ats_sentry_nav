@@ -79,6 +79,10 @@ public:
                                Eigen::Matrix3d &state_jacobian,
                                Eigen::Matrix3d &current_control_jacobian,
                                Eigen::Matrix3d &previous_control_jacobian);
+  /** @brief 第 step 步的动力学积分步长：step=0 按实测控制周期 first_step_dt（50 Hz），step>=1 按 dt。 */
+  static double horizonStepDt(int step, double first_step_dt, double dt);
+  /** @brief 相邻控制 u_{k-1}->u_k 的步中点过渡时长（k=0: dt0, k=1: 0.5*(dt0+dt), k>=2: dt）。 */
+  static double controlTransitionDt(int step, double first_step_dt, double dt);
   /** @brief 带一阶执行器滞后的共享模型完整状态 rollout。 */
   static std::vector<State> rolloutWithLag(const State &initial,
                                            const std::vector<Control> &controls,

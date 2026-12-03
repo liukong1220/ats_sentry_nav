@@ -201,7 +201,8 @@ LtvQpPrimalCandidate LtvQpCandidateReconstructor::reconstruct(
       candidate.controls.clear();
       return candidate;
     }
-    const double step_dt = step == 0 ? effective_first_dt : config.dt;
+    const double step_dt =
+        Se2Model::controlTransitionDt(step, effective_first_dt, config.dt);
     const Control projected =
         projector.clampStepIncrement(raw_control, prev_control, step_dt);
     if (!projected.allFinite()) {
@@ -297,6 +298,7 @@ LtvQpCandidateAudit LtvQpCandidateValidator::validate(
     reject(audit, "input_health_emergency_or_collision_reject");
     return audit;
   }
+  const bool is_omni_x = isOmniXChassis(config);
   if (!finiteNonnegative(config.max_vx) ||
       !finiteNonnegative(config.max_vy) ||
       !finiteNonnegative(config.max_wz) ||
@@ -308,7 +310,8 @@ LtvQpCandidateAudit LtvQpCandidateValidator::validate(
       !std::isfinite(config.max_wheel_speed) || config.max_wheel_speed <= 0.0 ||
       !std::isfinite(config.max_wheel_acceleration) ||
       config.max_wheel_acceleration <= 0.0 ||
-      !std::isfinite(config.max_steer_rate) || config.max_steer_rate <= 0.0) {
+      !finiteNonnegative(config.max_steer_rate) ||
+      (!is_omni_x && config.max_steer_rate <= 0.0)) {
     reject(audit, "unverifiable_hard_constraint_configuration");
     return audit;
   }
@@ -344,12 +347,14 @@ LtvQpCandidateAudit LtvQpCandidateValidator::validate(
 
   Control previous = last_control;
   ZeroSpeedGuard zero_speed_guard(guard_config);
-  const auto initial_modules = moduleVelocities(previous, config);
-  std::array<double, 4> initial_speeds{};
-  for (std::size_t index = 0; index < initial_speeds.size(); ++index) {
-    initial_speeds[index] = initial_modules[index].norm();
+  if (!is_omni_x) {
+    const auto initial_modules = moduleVelocities(previous, config);
+    std::array<double, 4> initial_speeds{};
+    for (std::size_t index = 0; index < initial_speeds.size(); ++index) {
+      initial_speeds[index] = initial_modules[index].norm();
+    }
+    zero_speed_guard.update(initial_speeds);
   }
-  zero_speed_guard.update(initial_speeds);
 
   const Se2MpcController projector(config);
   for (int step = 0; step < problem.horizon; ++step) {
@@ -362,9 +367,7 @@ LtvQpCandidateAudit LtvQpCandidateValidator::validate(
       return audit;
     }
     const double step_dt =
-        (step == 0 && std::isfinite(first_step_dt) && first_step_dt > 0.0)
-            ? first_step_dt
-            : config.dt;
+        Se2Model::controlTransitionDt(step, first_step_dt, config.dt);
     const Control candidate =
         projector.clampStepIncrement(raw_candidate, previous, step_dt);
     if (!candidate.allFinite()) {
@@ -395,50 +398,67 @@ LtvQpCandidateAudit LtvQpCandidateValidator::validate(
         audit.actual_hard_constraint_maximum_violation,
         absoluteViolation(body_delta(2), config.max_awz * step_dt));
 
-    const auto previous_modules = moduleVelocities(previous, config);
-    const auto candidate_modules = moduleVelocities(candidate, config);
-    std::array<double, 4> candidate_speeds{};
-    for (std::size_t module = 0; module < candidate_modules.size(); ++module) {
-      const double previous_speed = previous_modules[module].norm();
-      const double candidate_speed = candidate_modules[module].norm();
-      candidate_speeds[module] = candidate_speed;
-      const double wheel_speed_viol =
-          upperViolation(candidate_speed, config.max_wheel_speed);
-      audit.max_wheel_speed_violation =
-          std::max(audit.max_wheel_speed_violation, wheel_speed_viol);
-      audit.actual_hard_constraint_maximum_violation = std::max(
-          audit.actual_hard_constraint_maximum_violation, wheel_speed_viol);
-
-      double cosine = 1.0;
-      const bool both_moving = candidate_speed > 1e-4 && previous_speed > 1e-4;
-      if (both_moving) {
-        cosine = std::clamp(
-            candidate_modules[module].dot(previous_modules[module]) /
-                (candidate_speed * previous_speed),
-            -1.0, 1.0);
-      }
-      // 统一滚速标量增量 + 舵角速率解耦审计（与 Se2MpcController::moduleIncrementFeasible 对齐）
-      const double rolling_speed_delta =
-          both_moving ? (cosine >= 0.0 ? std::abs(candidate_speed - previous_speed)
-                                       : (candidate_speed + previous_speed))
-                      : (candidate_modules[module] - previous_modules[module]).norm();
-      audit.actual_hard_constraint_maximum_violation = std::max(
-          audit.actual_hard_constraint_maximum_violation,
-          upperViolation(rolling_speed_delta,
-                         config.max_wheel_acceleration * step_dt));
-
-      if (zero_speed_guard.angleConstraintDefined(previous_speed,
-                                                  candidate_speed)) {
-        ++audit.steering_rate_constraints_checked;
+    if (is_omni_x) {
+      const auto prev_omni = omniXWheelSpeeds(previous, config);
+      const auto cand_omni = omniXWheelSpeeds(candidate, config);
+      for (std::size_t module = 0; module < cand_omni.size(); ++module) {
+        const double wheel_speed_viol =
+            upperViolation(std::abs(cand_omni[module]), config.max_wheel_speed);
+        audit.max_wheel_speed_violation =
+            std::max(audit.max_wheel_speed_violation, wheel_speed_viol);
+        audit.actual_hard_constraint_maximum_violation = std::max(
+            audit.actual_hard_constraint_maximum_violation, wheel_speed_viol);
         audit.actual_hard_constraint_maximum_violation = std::max(
             audit.actual_hard_constraint_maximum_violation,
-            upperViolation(std::acos(std::abs(cosine)),
-                           config.max_steer_rate * step_dt));
-      } else {
-        ++audit.steering_rate_constraints_skipped_by_zero_speed_guard;
+            upperViolation(std::abs(cand_omni[module] - prev_omni[module]),
+                           config.max_wheel_acceleration * step_dt));
       }
+    } else {
+      const auto previous_modules = moduleVelocities(previous, config);
+      const auto candidate_modules = moduleVelocities(candidate, config);
+      std::array<double, 4> candidate_speeds{};
+      for (std::size_t module = 0; module < candidate_modules.size(); ++module) {
+        const double previous_speed = previous_modules[module].norm();
+        const double candidate_speed = candidate_modules[module].norm();
+        candidate_speeds[module] = candidate_speed;
+        const double wheel_speed_viol =
+            upperViolation(candidate_speed, config.max_wheel_speed);
+        audit.max_wheel_speed_violation =
+            std::max(audit.max_wheel_speed_violation, wheel_speed_viol);
+        audit.actual_hard_constraint_maximum_violation = std::max(
+            audit.actual_hard_constraint_maximum_violation, wheel_speed_viol);
+
+        double cosine = 1.0;
+        const bool both_moving = candidate_speed > 1e-4 && previous_speed > 1e-4;
+        if (both_moving) {
+          cosine = std::clamp(
+              candidate_modules[module].dot(previous_modules[module]) /
+                  (candidate_speed * previous_speed),
+              -1.0, 1.0);
+        }
+        // 统一滚速标量增量 + 舵角速率解耦审计（与 Se2MpcController::moduleIncrementFeasible 对齐）
+        const double rolling_speed_delta =
+            both_moving ? (cosine >= 0.0 ? std::abs(candidate_speed - previous_speed)
+                                         : (candidate_speed + previous_speed))
+                        : (candidate_modules[module] - previous_modules[module]).norm();
+        audit.actual_hard_constraint_maximum_violation = std::max(
+            audit.actual_hard_constraint_maximum_violation,
+            upperViolation(rolling_speed_delta,
+                           config.max_wheel_acceleration * step_dt));
+
+        if (zero_speed_guard.angleConstraintDefined(previous_speed,
+                                                    candidate_speed)) {
+          ++audit.steering_rate_constraints_checked;
+          audit.actual_hard_constraint_maximum_violation = std::max(
+              audit.actual_hard_constraint_maximum_violation,
+              upperViolation(std::acos(std::abs(cosine)),
+                             config.max_steer_rate * step_dt));
+        } else {
+          ++audit.steering_rate_constraints_skipped_by_zero_speed_guard;
+        }
+      }
+      zero_speed_guard.update(candidate_speeds);
     }
-    zero_speed_guard.update(candidate_speeds);
     previous = candidate;
   }
 
@@ -505,7 +525,8 @@ LtvQpCandidateAudit LtvQpCandidateValidator::validate(
     const Control raw =
         nominal_controls[static_cast<std::size_t>(step)] +
         result.primal_solution.segment<3>(control_offset);
-    const double step_dt = step == 0 ? effective_first_dt : config.dt;
+    const double step_dt =
+        Se2Model::controlTransitionDt(step, effective_first_dt, config.dt);
     const Control reconstructed =
         projector.clampStepIncrement(raw, prev_control, step_dt);
     if (!reconstructed.allFinite() ||

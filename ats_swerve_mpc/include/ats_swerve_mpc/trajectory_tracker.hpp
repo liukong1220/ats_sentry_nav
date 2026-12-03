@@ -122,10 +122,10 @@ public:
   double remainingTranslation(const TrajectoryProjection & projection) const;
   /** @brief 将横向误差转换为 [min_progress_scale,1] 的连续时间缩放。 */
   double progressScale(double cross_track_error) const;
-  /** @brief 从投影时刻采样 horizon+1 个状态和车体系速度参考（支持外部安全减速尺度联动收缩前瞻）。 */
+  /** @brief 从投影时刻采样 horizon+1 个状态和车体系速度参考（支持外部安全减速尺度与首步 50Hz 步长）。 */
   std::vector<Se2Reference> buildHorizon(
     const TrajectoryProjection & projection, int horizon, double dt,
-    double external_speed_scale = 1.0) const;
+    double external_speed_scale = 1.0, double first_step_dt = -1.0) const;
 
 private:
   /** @brief 投影入口的共用实现；按参数决定是否将 yaw 计入距离度量。 */
@@ -136,8 +136,8 @@ private:
     const Eigen::Vector2d & position, double yaw, bool use_yaw, bool restrict_progress,
     std::optional<std::size_t> segment_begin = std::nullopt,
     std::optional<double> max_time_cap = std::nullopt) const;
-  /** @brief 在相邻时间点间插值位置/yaw，并由离散差分生成 body-frame 控制参考。 */
-  bool sampleReference(double time, Se2Reference & reference) const;
+  /** @brief 在相邻时间点间插值位置/yaw，并按步中点偏航精确生成 ZOH 车体系控制参考。 */
+  bool sampleReference(double time, Se2Reference & reference, double step_dt = 0.0) const;
   /** @brief 统一 trajectory yaw 插值的最短角归一化。 */
   static double normalizeAngle(double angle);
   /** @brief 沿最短旋转方向插值 yaw，避免穿越 +/-pi 时反向大转。 */

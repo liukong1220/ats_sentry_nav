@@ -3,7 +3,9 @@
 #ifndef ATS_SWERVE_MPC__SE2_MPC_CONTROLLER_HPP_
 #define ATS_SWERVE_MPC__SE2_MPC_CONTROLLER_HPP_
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <vector>
 
 #include <Eigen/Core>
@@ -12,14 +14,21 @@
 
 namespace ats_swerve_mpc {
 
+enum class ChassisType {
+  kSwerve = 0,
+  kOmniX = 1,
+};
+
 /**
- * @brief 四舵轮底盘 SE(2) MPC（OSQP v1.0.0 稀疏 SQP-RTI）配置。
+ * @brief 四舵轮/全向轮底盘 SE(2) MPC（OSQP v1.0.0 稀疏 SQP-RTI）配置。
  *
  * 所有量纲统一为 SI：长度 m、速度 m/s、加速度 m/s^2、角度 rad、角速度 rad/s。
  * 控制量为车体系 Twist [vx, vy, wz]，状态量为世界系位姿 [x, y, yaw]。
  * 每个动力学参数都必须与实车物理部件一一对应，标注见各字段注释。
  */
 struct Se2MpcConfig {
+  // 底盘运动学构型：kSwerve（四舵轮，默认）或 kOmniX（45° X 型四全向轮）。
+  ChassisType chassis_type = ChassisType::kSwerve;
   // 预测步数（无量纲）。horizon * dt 即预测时域长度，需覆盖实车一次制动距离。
   int horizon = 26;
   // 离散步长 [s]。与 50 Hz 实时控制周期解耦，首步增量约束按实测 step_dt 计算。
@@ -75,8 +84,30 @@ struct Se2MpcConfig {
 struct Se2Reference {
   State state = State::Zero();
   Control control = Control::Zero();
+  Eigen::Vector2d world_velocity = Eigen::Vector2d::Zero();
   Eigen::Vector2d world_acceleration = Eigen::Vector2d::Zero();
 };
+
+inline bool isOmniXChassis(const Se2MpcConfig &config) {
+  return config.chassis_type == ChassisType::kOmniX;
+}
+
+/**
+ * @brief 计算 45° X 型四全向轮（LF/LR/RR/RF）单轮有符号滚动线速度 [m/s]。
+ */
+inline std::array<double, 4> omniXWheelSpeeds(const Control &control,
+                                              const Se2MpcConfig &config) {
+  constexpr double kInvSqrt2 = 0.70710678118654752440;
+  const double r_omni = std::hypot(std::max(0.0, config.wheel_base_x),
+                                   std::max(0.0, config.wheel_base_y));
+  const double w_term = r_omni * control(2);
+  return {{
+      (-control(0) + control(1)) * kInvSqrt2 + w_term,
+      (-control(0) - control(1)) * kInvSqrt2 + w_term,
+      (control(0) - control(1)) * kInvSqrt2 + w_term,
+      (control(0) + control(1)) * kInvSqrt2 + w_term,
+  }};
+}
 
 /**
  * @brief 旋转相位补偿（报告附录 A.9）：把求解用状态的 yaw 换成 psi + omega * t_d / 2。
