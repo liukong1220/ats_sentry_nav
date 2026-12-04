@@ -58,6 +58,8 @@ public:
 
   void InsertPoint(const PointT & pt);
 
+  bool InsertPoint(const PointT & pt, const float min_dist_sq, const std::size_t max_points);
+
   inline bool Empty() const;
 
   inline std::size_t Size() const;
@@ -85,6 +87,12 @@ public:
   IVoxNodePhc(const PointT & center, const float & side_length, const int & phc_order = 6);
 
   void InsertPoint(const PointT & pt);
+
+  bool InsertPoint(const PointT & pt, const float /*min_dist_sq*/, const std::size_t /*max_points*/)
+  {
+    InsertPoint(pt);
+    return true;
+  }
 
   void ErasePoint(const PointT & pt, const double erase_distance_th_);
 
@@ -138,6 +146,28 @@ void IVoxNode<PointT, dim>::InsertPoint(const PointT & pt)
 }
 
 template <typename PointT, int dim>
+bool IVoxNode<PointT, dim>::InsertPoint(
+  const PointT & pt, const float min_dist_sq, const std::size_t max_points)
+{
+  if (max_points > 0U && points_.size() >= max_points) {
+    return false;
+  }
+  if (min_dist_sq > 0.0f) {
+    const double min_dist_sq_d = static_cast<double>(min_dist_sq);
+    for (const auto & existing : points_) {
+      if (distance2(existing, pt) < min_dist_sq_d) {
+        return false;
+      }
+    }
+  }
+  if (max_points > 0U && points_.capacity() == 0U) {
+    points_.reserve(std::min<std::size_t>(max_points, 8U));
+  }
+  points_.template emplace_back(pt);
+  return true;
+}
+
+template <typename PointT, int dim>
 bool IVoxNode<PointT, dim>::Empty() const
 {
   return points_.empty();
@@ -171,6 +201,7 @@ int IVoxNode<PointT, dim>::KNNPointByCondition(
   }
 #endif
 
+  const double max_range2 = max_range * max_range;
   for (const auto & pt : points_) {
 #ifdef INNER_TIMER
     auto t0 = std::chrono::high_resolution_clock::now();
@@ -179,7 +210,7 @@ int IVoxNode<PointT, dim>::KNNPointByCondition(
 #ifdef INNER_TIMER
     auto t1 = std::chrono::high_resolution_clock::now();
 #endif
-    if (d < max_range * max_range) {
+    if (d < max_range2) {
       dis_points.template emplace_back(DistPoint(d, this, &pt - points_.data()));
     }
 #ifdef INNER_TIMER

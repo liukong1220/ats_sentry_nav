@@ -764,11 +764,15 @@ angvel_avr << imu_last.angular_velocity.x, imu_last.angular_velocity.y,
       }
       const double scan_wall_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - scan_wall_t0).count();
+      const std::size_t ivox_grids = ivox_ ? ivox_->NumValidGrids() : 0U;
+      const std::size_t ivox_pts = ivox_ ? ivox_->NumPoints() : 0U;
+      const std::size_t ivox_max = ivox_ ? ivox_->MaxVoxelPoints() : 0U;
       RCLCPP_INFO_THROTTLE(
         nh->get_logger(), *nh->get_clock(), 2000,
-        "[point_lio 帧统计] wall_ms=%.3f surf_pts=%d batches=%zu effct_feat=%d imu_odom=%s",
+        "[point_lio 帧统计] wall_ms=%.3f surf_pts=%d batches=%zu effct_feat=%d "
+        "ivox_grids=%zu ivox_pts=%zu ivox_max=%zu imu_odom=%s",
         scan_wall_ms, feats_down_size, time_seq.size(), effct_feat_num,
-        imu_odom_en ? "on" : "off");
+        ivox_grids, ivox_pts, ivox_max, imu_odom_en ? "on" : "off");
       /******* Publish points *******/
       if (scan_pub_en || pcd_save_en) publish_frame_world(pub_laser_cloud_full_res);
     } else {

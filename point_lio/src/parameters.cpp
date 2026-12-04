@@ -181,6 +181,17 @@ void readParameters(std::shared_ptr<rclcpp::Node> & nh)
     nh->declare_parameter<float>("mapping.ivox_grid_resolution", 0.2);
     nh->get_parameter("mapping.ivox_grid_resolution", ivox_options_.resolution_);
 
+    int ivox_max_pts = static_cast<int>(ivox_options_.max_points_per_voxel_);
+    nh->declare_parameter<int>("mapping.ivox_max_points_per_voxel", ivox_max_pts);
+    nh->get_parameter("mapping.ivox_max_points_per_voxel", ivox_max_pts);
+    ivox_options_.max_points_per_voxel_ =
+      static_cast<std::size_t>(std::clamp(ivox_max_pts, 8, 128));
+
+    double ivox_min_dist = static_cast<double>(ivox_options_.min_point_dist_);
+    nh->declare_parameter<double>("mapping.ivox_min_point_dist", ivox_min_dist);
+    nh->get_parameter("mapping.ivox_min_point_dist", ivox_min_dist);
+    ivox_options_.min_point_dist_ = static_cast<float>(std::clamp(ivox_min_dist, 0.0, 0.5));
+
     nh->declare_parameter<int>("ivox_nearby_type", 18);
     nh->get_parameter("ivox_nearby_type", ivox_nearby_type);
 
@@ -289,9 +300,11 @@ void logEffectiveParameters(const std::shared_ptr<rclcpp::Node> & nh)
   RCLCPP_INFO(
     nh->get_logger(),
     "[point_lio 生效参数] filter_size_surf=%.6f filter_size_map=%.6f "
-    "ivox_nearby_type=%d ivox_grid_resolution=%.6f init_map_size=%d",
+    "ivox_nearby_type=%d ivox_grid_resolution=%.6f ivox_max_pts=%zu ivox_min_dist=%.4f "
+    "init_map_size=%d",
     filter_size_surf_min, filter_size_map_min, ivox_nearby_type,
-    static_cast<double>(ivox_options_.resolution_), init_map_size);
+    static_cast<double>(ivox_options_.resolution_), ivox_options_.max_points_per_voxel_,
+    static_cast<double>(ivox_options_.min_point_dist_), init_map_size);
   RCLCPP_INFO(
     nh->get_logger(),
     "[point_lio 生效参数] lidar_time_inte=%.6f imu_time_inte=%.6f time_diff_lidar_to_imu=%.6f",

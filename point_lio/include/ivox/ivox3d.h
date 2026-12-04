@@ -64,6 +64,8 @@ public:
     float inv_resolution_ = 10.0;                   // inverse resolution
     NearbyType nearby_type_ = NearbyType::NEARBY6;  // nearby range
     std::size_t capacity_ = 1000000;                // capacity
+    std::size_t max_points_per_voxel_ = 24;         // per-voxel point cap (0 = unbounded)
+    float min_point_dist_ = 0.10f;                  // per-voxel min point spacing [m]
   };
 
   /**
@@ -93,7 +95,10 @@ public:
   bool GetClosestPoint(const PointVector & cloud, PointVector & closest_cloud);
 
   /// get number of points
-  size_t NumPoints() const;
+  size_t NumPoints() const { return total_points_; }
+
+  /// get max points stored in any single voxel
+  size_t MaxVoxelPoints() const { return max_voxel_points_; }
 
   /// get number of valid grids
   size_t NumValidGrids() const;
@@ -119,6 +124,8 @@ private:
   // grids_map_;                                        // voxel hash map
   std::list<std::pair<KeyType, NodeType>> grids_cache_;  // voxel cache
   std::vector<KeyType> nearby_grids_;                    // nearbys
+  std::size_t total_points_ = 0;
+  std::size_t max_voxel_points_ = 0;
 };
 
 template <int dim, IVoxNodeType node_type, typename PointType>
@@ -153,8 +160,12 @@ template <int dim, IVoxNodeType node_type, typename PointType>
 bool IVox<dim, node_type, PointType>::GetClosestPoint(
   const PointType & pt, PointVector & closest_pt, int max_num, double max_range)
 {
-  std::vector<DistPoint> candidates;
-  candidates.reserve(max_num * nearby_grids_.size());
+  thread_local std::vector<DistPoint> candidates;
+  candidates.clear();
+  const std::size_t reserve_n = static_cast<std::size_t>(max_num) * nearby_grids_.size();
+  if (candidates.capacity() < reserve_n) {
+    candidates.reserve(reserve_n);
+  }
 
   auto key = Pos2Grid(ToEigen<float, dim>(pt));
 
@@ -279,6 +290,8 @@ bool IVox<dim, node_type, PointType>::GetClosestPoint(
 template <int dim, IVoxNodeType node_type, typename PointType>
 void IVox<dim, node_type, PointType>::AddPoints(const PointVector & points_to_add)
 {
+  const float min_dist_sq =
+    options_.min_point_dist_ > 0.0f ? options_.min_point_dist_ * options_.min_point_dist_ : 0.0f;
   for (size_t i = 0; i < points_to_add.size(); i++) {
     auto key = Pos2Grid(
       Eigen::Matrix<float, dim, 1>(points_to_add[i].x, points_to_add[i].y, points_to_add[i].z));
@@ -290,14 +303,26 @@ void IVox<dim, node_type, PointType>::AddPoints(const PointVector & points_to_ad
       grids_cache_.push_front({key, NodeType(center, options_.resolution_)});
       grids_map_.insert({key, grids_cache_.begin()});
 
-      grids_cache_.front().second.InsertPoint(points_to_add[i]);
+      if (grids_cache_.front().second.InsertPoint(
+            points_to_add[i], min_dist_sq, options_.max_points_per_voxel_))
+      {
+        ++total_points_;
+        max_voxel_points_ = std::max(max_voxel_points_, grids_cache_.front().second.Size());
+      }
 
       if (grids_map_.size() >= options_.capacity_) {
+        const std::size_t evicted = grids_cache_.back().second.Size();
+        total_points_ = total_points_ >= evicted ? (total_points_ - evicted) : 0U;
         grids_map_.erase(grids_cache_.back().first);
         grids_cache_.pop_back();
       }
     } else {
-      iter->second->second.InsertPoint(points_to_add[i]);
+      if (iter->second->second.InsertPoint(
+            points_to_add[i], min_dist_sq, options_.max_points_per_voxel_))
+      {
+        ++total_points_;
+        max_voxel_points_ = std::max(max_voxel_points_, iter->second->second.Size());
+      }
       grids_cache_.splice(grids_cache_.begin(), grids_cache_, iter->second);
       grids_map_[key] = grids_cache_.begin();
     }
