@@ -306,6 +306,8 @@ private:
   double omni_diag_stall_sec_{0.0};
   double omni_diag_dither_rem_sec_{0.0};
   double omni_diag_dither_sign_{-1.0};
+  double swerve_slope_stall_sec_{0.0};
+  bool braking_from_idle_spin_{false};
   EmergencyStopWatchdog emergency_stop_watchdog_;
   bool emergency_stop_watchdog_enabled_ = true;
   bool execution_command_enabled_ = false;

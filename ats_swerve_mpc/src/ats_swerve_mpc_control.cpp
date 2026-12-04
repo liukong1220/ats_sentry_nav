@@ -141,6 +141,7 @@ void AtsSwerveMpcNode::onControlTimer() {
       }
       last_control_update_steady_ = cycle_start;
     }
+    braking_from_idle_spin_ = true;
     runIdleSpinControlCycle(current, measured_velocity, idle_step_dt,
                             cycle_start, idle_spin_target_wz, std::nullopt,
                             first_idle_cycle);
@@ -252,6 +253,7 @@ void AtsSwerveMpcNode::onControlTimer() {
   if (terminal_approach_distance <= goal_position_tolerance_) {
     if (open_spinning_terminal) {
       // 开阔终目标到达容差圆后直接转入锚点保持 + 360° 安全自旋，无缝衔接 MODE_IDLE_SPIN。
+      braking_from_idle_spin_ = true;
       runIdleSpinControlCycle(current, measured_velocity, actual_step_dt,
                               cycle_start, reference_terminal_yaw_rate,
                               goal.head<2>(), first_active_cycle);
@@ -407,6 +409,31 @@ void AtsSwerveMpcNode::onControlTimer() {
   // 7. 应用第一个控制量（含健康预测期 SLOWDOWN/BRAKE 平滑减速与终点区限速）并发布
   const double prev_horizon_scale = last_rollout_horizon_scale_;
   last_control_ = result.controls.front();
+  // 从高速原地小陀螺（MODE_IDLE_SPIN，7-8 rad/s）切入非自旋对角/入洞轨迹时，
+  // 仅当确实来自原地高速自旋且当前位姿原地旋转足迹净空充裕（>= 0.05 m）时，先原地刹停角速再平移，
+  // 避免误触发在窄区 U-turn 轨迹上冻结平移导致贴墙旋转擦边（如 T3 goal_36）。
+  if (prioritize_linear_velocity) {
+    braking_from_idle_spin_ = false;
+  } else if (braking_from_idle_spin_ && !snapshot.references.empty()) {
+    const double ref_yaw_err = std::abs(
+        normalizeAngle(snapshot.references.front().state(2) - current(2)));
+    const double current_spin_rate = std::max(
+        measured_velocity.allFinite() ? std::abs(measured_velocity(2)) : 0.0,
+        std::abs(snapshot.last_control_before_solve(2)));
+    if (current_spin_rate <= 1.5 || ref_yaw_err <= 0.35) {
+      braking_from_idle_spin_ = false;
+    } else if (ref_yaw_err > 0.65) {
+      Control spin_brake_target = last_control_;
+      spin_brake_target.head<2>().setZero();
+      last_control_ = controller_->clampStepIncrement(
+          spin_brake_target, snapshot.last_control_before_solve,
+          snapshot.first_step_dt);
+      if (!result.controls.empty()) {
+        result.controls.front() = last_control_;
+        controller_->commitWarmControls(result.controls);
+      }
+    }
+  }
   if ((rollout_safety.level == RolloutSafetyLevel::kSlowdown ||
        rollout_safety.level == RolloutSafetyLevel::kBrake) &&
       rollout_safety.speed_scale < 1.0 - 1e-6) {
@@ -550,6 +577,46 @@ void AtsSwerveMpcNode::onControlTimer() {
       }
     } else { omni_diag_stall_sec_ = std::max(0.0, omni_diag_stall_sec_ - snapshot.first_step_dt); }
   } else { omni_diag_stall_sec_ = omni_diag_dither_rem_sec_ = 0.0; }
+  // 舵轮底盘在坡面/高台末端受终点限速（d/tau）压至 <0.05 m/s 时可能无法克服重力与静摩擦；
+  // 连续静滞 >= 0.45 s 时沿 MPC 期望平移方向温和提速至安全脱静滞下限，严格经 rollout 足迹安全门复核。
+  if (!isOmniXChassis(controller_->config()) && active_map_snapshot &&
+      terminal_approach_distance > goal_position_tolerance_ &&
+      (rollout_safety.level == RolloutSafetyLevel::kSafe ||
+       rollout_safety.level == RolloutSafetyLevel::kSlowdown)) {
+    const double cmd_v = last_control_.head<2>().norm();
+    const double meas_v = measured_velocity.head<2>().norm();
+    const bool slope_stalled = cmd_v >= 0.015 && meas_v <= 0.025 &&
+        std::abs(measured_velocity(2)) <= 0.15;
+    if (slope_stalled) {
+      swerve_slope_stall_sec_ = std::min(2.0, swerve_slope_stall_sec_ + snapshot.first_step_dt);
+    } else if (meas_v >= 0.05) {
+      swerve_slope_stall_sec_ = 0.0;
+    } else {
+      swerve_slope_stall_sec_ = std::max(0.0, swerve_slope_stall_sec_ - snapshot.first_step_dt);
+    }
+    if (swerve_slope_stall_sec_ >= 0.45 && cmd_v >= 0.015) {
+      const double target_v = std::clamp(
+          std::max(0.20, 3.0 * terminal_approach_distance), 0.20, 0.30);
+      if (cmd_v < target_v) {
+        Control cand = last_control_;
+        cand.head<2>() *= (target_v / cmd_v);
+        std::vector<State> states(5, current);
+        for (int k = 1; k <= 4; ++k) {
+          states[k] = Se2Model::dynamics(states[k - 1], cand, 0.05);
+        }
+        const auto ev = evaluateRolloutFootprintSafety(
+            *active_map_snapshot, snapshot_from_odom, states, 0.05);
+        if ((ev.level == RolloutSafetyLevel::kSafe || ev.level == RolloutSafetyLevel::kSlowdown) &&
+            ev.min_footprint_clearance_m >= 0.02) {
+          last_control_ = controller_->clampBodyAndWheelLimits(
+              controller_->clampStepIncrement(
+                  cand, snapshot.last_control_before_solve, snapshot.first_step_dt));
+        }
+      }
+    }
+  } else {
+    swerve_slope_stall_sec_ = 0.0;
+  }
   const auto command_publish_start = std::chrono::steady_clock::now();
   publishCommand(last_control_);
   recordTiming(telemetry, ControlCycleTimingStage::kCommandPublish,
@@ -772,6 +839,7 @@ void AtsSwerveMpcNode::publishZeroCommandForFailure(const char *reason_zh) {
   last_control_.setZero();
   omni_diag_stall_sec_ = 0.0;
   omni_diag_dither_rem_sec_ = 0.0;
+  swerve_slope_stall_sec_ = 0.0;
   idle_spin_anchor_xy_.reset();
   last_control_update_stamp_.reset();
   last_control_update_steady_.reset();
@@ -968,6 +1036,7 @@ void AtsSwerveMpcNode::engageFailStop(
   last_control_.setZero();
   omni_diag_stall_sec_ = 0.0;
   omni_diag_dither_rem_sec_ = 0.0;
+  swerve_slope_stall_sec_ = 0.0;
   idle_spin_anchor_xy_.reset();
   last_control_update_stamp_.reset();
   last_control_update_steady_.reset();
