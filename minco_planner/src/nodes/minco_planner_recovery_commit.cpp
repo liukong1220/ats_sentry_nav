@@ -403,18 +403,63 @@ void MincoPlannerNode::tryEscapePrefixAndLocalReverse(
         get_logger(), *get_clock(), log_throttle_ms_, "【脱困航向保持失败】已尝试：%s", tried.str().c_str());
     }
   }
-  // 局部倒退脱困：当近端（如窄通道/隧道口附近贴障起步或前向拐弯角点擦墙）存在足迹冲突且零位点尚未被完全锁死时，
-  // 优先尝试保持当前航向直线倒退（v_x < 0）或沿局部 ESDF 梯度平移 0.25~0.65 m 到更高净空的局部锚点，
-  // 再从局部锚点重接剩余路径，整条组合候选必须严格通过同一零冲突矩形足迹与扫掠门禁。
-  if (!safety.safe && !safety.collisions.empty() && !rolling_budget_exceeded() &&
+  // 局部倒退脱困 / 窄区起步原地转向重定位：
+  // 1) 当近端存在足迹冲突且零位点尚未被完全锁死时，尝试保持当前航向直线倒退/沿梯度或出发切向平移至更高净空锚点；
+  // 2) 当路径本身安全但起点原地大角度转向矩形净空极窄（< 0.035 m，如隧道口斜角起步扫过 ±45° 峰值外接圆导致跟踪微抖擦边），
+  //    先沿出发切向/梯度保持起点航向直驶 0.25~0.65 m 脱出窄口至开阔锚点再完成原地旋转，严格要求组合轨迹零冲突且旋转净空显著提升。
+  bool tight_start_inplace_turn = false;
+  double start_turn_min_clearance = std::numeric_limits<double>::infinity();
+  double start_turn_end_yaw = start_yaw;
+  double start_pose_clearance = std::numeric_limits<double>::infinity();
+  if (safety.safe && !reference.points.empty() && clearance_esdf && clearance_esdf->available() &&
+    std::hypot(
+      goal.pose.position.x - start.pose.position.x,
+      goal.pose.position.y - start.pose.position.y) >= 0.35 &&
     (!seed_ptr || !seed_ptr->valid || seed_ptr->velocity.norm() <= 0.20))
   {
-    const std::size_t earliest_conflict = std::min_element(
-      safety.collisions.begin(), safety.collisions.end(),
-      [](const CollisionSample & a, const CollisionSample & b) {
-        return a.trajectory_index < b.trajectory_index;
-      })->trajectory_index;
-    if (earliest_conflict <= 24U && clearance_esdf && clearance_esdf->available()) {
+    if (!std::isfinite(reference.points.front().clearance)) {
+      annotateClearance(reference, *map_snapshot);
+    }
+    start_pose_clearance = reference.points.front().clearance;
+    double max_start_dyaw = 0.0;
+    const std::size_t scan_limit = std::min<std::size_t>(reference.points.size(), 40U);
+    for (std::size_t i = 0U; i < scan_limit; ++i) {
+      const auto & pt = reference.points[i];
+      if (std::hypot(pt.x - start.pose.position.x, pt.y - start.pose.position.y) > 0.08) {
+        break;
+      }
+      const double dy = std::abs(std::remainder(pt.yaw - start_yaw, 2.0 * M_PI));
+      max_start_dyaw = std::max(max_start_dyaw, dy);
+      if (std::isfinite(pt.clearance)) {
+        start_turn_min_clearance = std::min(start_turn_min_clearance, pt.clearance);
+      }
+      start_turn_end_yaw = pt.yaw;
+    }
+    tight_start_inplace_turn =
+      (max_start_dyaw >= 0.25) &&
+      std::isfinite(start_turn_min_clearance) &&
+      (start_turn_min_clearance < 0.035);
+  }
+  if (((!safety.safe && !safety.collisions.empty()) || tight_start_inplace_turn) &&
+    !rolling_budget_exceeded() &&
+    (!seed_ptr || !seed_ptr->valid || seed_ptr->velocity.norm() <= 0.20))
+  {
+    const std::size_t earliest_conflict = (!safety.collisions.empty()) ?
+      std::min_element(
+        safety.collisions.begin(), safety.collisions.end(),
+        [](const CollisionSample & a, const CollisionSample & b) {
+          return a.trajectory_index < b.trajectory_index;
+        })->trajectory_index : 0U;
+    const bool near_start_conflict =
+      !safety.collisions.empty() &&
+      (earliest_conflict <= 24U ||
+       (earliest_conflict < reference.points.size() &&
+        std::hypot(
+          reference.points[earliest_conflict].x - start.pose.position.x,
+          reference.points[earliest_conflict].y - start.pose.position.y) <= 0.35));
+    if ((tight_start_inplace_turn || near_start_conflict) &&
+      clearance_esdf && clearance_esdf->available())
+    {
       const double sx = start.pose.position.x;
       const double sy = start.pose.position.y;
       const double start_d = clearance_esdf->getDistance(sx, sy);
@@ -426,6 +471,15 @@ void MincoPlannerNode::tryEscapePrefixAndLocalReverse(
       const Eigen::Vector2d grad = clearance_esdf->getGradient(sx, sy);
       if (grad.norm() > 0.20) {
         dirs.insert(dirs.begin(), grad.normalized());
+      }
+      for (const auto & pt : reference.points) {
+        const double dep_d = std::hypot(pt.x - sx, pt.y - sy);
+        if (dep_d >= 0.25) {
+          const Eigen::Vector2d dep_dir((pt.x - sx) / dep_d, (pt.y - sy) / dep_d);
+          dirs.insert(dirs.begin(), dep_dir);
+          dirs.push_back(-dep_dir);
+          break;
+        }
       }
       const double circum_radius = std::hypot(
         0.5 * footprint_params_.length + footprint_params_.safety_margin,
@@ -443,7 +497,11 @@ void MincoPlannerNode::tryEscapePrefixAndLocalReverse(
           const double ax = sx + dir.x() * dist;
           const double ay = sy + dir.y() * dist;
           const double ad = clearance_esdf->getDistance(ax, ay);
-          if (!std::isfinite(ad) || ad <= std::max(0.32, start_d + 0.02)) {
+          const bool anchor_clear_enough =
+            std::isfinite(ad) &&
+            (ad > std::max(0.32, start_d + 0.02) ||
+             (!tight_start_inplace_turn && ad >= circum_radius + 0.015 && ad >= start_d - 0.01));
+          if (!anchor_clear_enough) {
             continue;
           }
           ReferenceTrajectory backoff;
@@ -479,7 +537,7 @@ void MincoPlannerNode::tryEscapePrefixAndLocalReverse(
           const FootprintSafetyResult backoff_safety =
             safety_checker_.check(backoff, planning_grid, clearance_esdf.get());
           bool backoff_escape_ok = false;
-          if (!backoff_safety.safe && escape_prefix_params_.enabled) {
+          if (!tight_start_inplace_turn && !backoff_safety.safe && escape_prefix_params_.enabled) {
             EscapePrefixDecision be = evaluateEscapePrefix(
               backoff.points, backoff_safety.collisions, escape_prefix_params_);
             backoff_escape_ok = be.allowed &&
@@ -526,8 +584,14 @@ void MincoPlannerNode::tryEscapePrefixAndLocalReverse(
             continue;
           }
           // 在开阔锚点（ad >= circum_radius + 0.01）允许原地先旋转至入洞/目标航向，再接剩余路径，
-          // 解决洞口近旁斜角起步无法在原位旋转的零冲突规划问题（如 T3 goal_34/goal_41）。
-          std::vector<double> anchor_yaws{start_yaw};
+          // 解决洞口近旁斜角起步无法在原位旋转或原地旋转净空极窄的零冲突规划问题（如 T3 goal_34/goal_41）。
+          std::vector<double> anchor_yaws;
+          if (tight_start_inplace_turn && ad >= circum_radius + 0.01 &&
+            std::abs(std::remainder(start_turn_end_yaw - start_yaw, 2.0 * M_PI)) > 0.15)
+          {
+            anchor_yaws.push_back(start_turn_end_yaw);
+          }
+          anchor_yaws.push_back(start_yaw);
           if (ad >= circum_radius + 0.01) {
             if (std::abs(std::remainder(tail_goal_yaw - start_yaw, 2.0 * M_PI)) > 0.15) {
               anchor_yaws.push_back(tail_goal_yaw);
@@ -579,6 +643,60 @@ void MincoPlannerNode::tryEscapePrefixAndLocalReverse(
             annotateClearance(combined, *map_snapshot);
             const FootprintSafetyResult combined_safety =
               safety_checker_.check(combined, planning_grid, clearance_esdf.get());
+            if (tight_start_inplace_turn) {
+              if (!combined_safety.safe) {
+                continue;
+              }
+              const double backoff_floor =
+                (std::isfinite(start_pose_clearance) ? std::min(start_pose_clearance, 0.035) :
+                start_turn_min_clearance) - 0.003;
+              bool backoff_clr_ok = true;
+              const std::size_t backoff_end = std::min(backoff.points.size(), combined.points.size());
+              for (std::size_t k = 0U; k < backoff_end; ++k) {
+                if (!std::isfinite(combined.points[k].clearance) ||
+                  combined.points[k].clearance < backoff_floor)
+                {
+                  backoff_clr_ok = false;
+                  break;
+                }
+              }
+              if (!backoff_clr_ok) {
+                continue;
+              }
+              double combined_rot_min_clr = std::numeric_limits<double>::infinity();
+              const std::size_t rot_scan_end = std::min<std::size_t>(
+                combined.points.size(), backoff_with_turn.points.size() + 30U);
+              for (std::size_t k = 1U; k < rot_scan_end; ++k) {
+                const double step_dy = std::abs(std::remainder(
+                  combined.points[k].yaw - combined.points[k - 1U].yaw, 2.0 * M_PI));
+                if (std::abs(combined.points[k].yaw_rate) > 0.05 || step_dy > 0.01) {
+                  if (std::isfinite(combined.points[k].clearance)) {
+                    combined_rot_min_clr = std::min(combined_rot_min_clr, combined.points[k].clearance);
+                  }
+                }
+              }
+              if (!std::isfinite(combined_rot_min_clr) ||
+                combined_rot_min_clr < start_turn_min_clearance + 0.025)
+              {
+                continue;
+              }
+              RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), log_throttle_ms_,
+                "【起步转向重定位成功】anchor=(%.3f,%.3f) dist=%.2f m rot_clearance=%.3f->%.3f anchor_yaw=%.2f points=%zu。",
+                ax, ay, dist, start_turn_min_clearance, combined_rot_min_clr, anchor_yaw,
+                combined.points.size());
+              reference = std::move(combined);
+              safety = combined_safety;
+              escape_decision = EscapePrefixDecision{};
+              if (tail_spliced) {
+                has_spliced_tail = true;
+                active_goal_yaw = tail_goal_yaw;
+                active_is_final_goal = false;
+              }
+              selected_trace = std::move(tail_trace);
+              escaped = true;
+              break;
+            }
             EscapePrefixDecision combined_escape;
             bool combined_improves_escape = false;
             if (!combined_safety.safe && backoff_escape_ok) {
