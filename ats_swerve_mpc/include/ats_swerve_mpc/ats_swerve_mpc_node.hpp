@@ -303,6 +303,9 @@ private:
   rclcpp::Time last_stop_stamp_{0, 0, RCL_ROS_TIME};
   std::optional<CommandOrder> last_stop_command_;
   Control last_control_ = Control::Zero();
+  double omni_diag_stall_sec_{0.0};
+  double omni_diag_dither_rem_sec_{0.0};
+  double omni_diag_dither_sign_{-1.0};
   EmergencyStopWatchdog emergency_stop_watchdog_;
   bool emergency_stop_watchdog_enabled_ = true;
   bool execution_command_enabled_ = false;

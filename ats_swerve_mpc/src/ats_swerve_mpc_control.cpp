@@ -405,6 +405,7 @@ void AtsSwerveMpcNode::onControlTimer() {
     return;
   }
   // 7. 应用第一个控制量（含健康预测期 SLOWDOWN/BRAKE 平滑减速与终点区限速）并发布
+  const double prev_horizon_scale = last_rollout_horizon_scale_;
   last_control_ = result.controls.front();
   if ((rollout_safety.level == RolloutSafetyLevel::kSlowdown ||
        rollout_safety.level == RolloutSafetyLevel::kBrake) &&
@@ -413,14 +414,16 @@ void AtsSwerveMpcNode::onControlTimer() {
         std::clamp(rollout_safety.speed_scale, 0.25, 1.0);
     Control scaled_target = last_control_;
     if (rollout_safety.level == RolloutSafetyLevel::kSlowdown) {
-      // kSlowdown 表示预测无碰撞但靠近墙面（如 0.80 m 窄隧道）；仅限制高速接近，
-      // 保留 0.35 m/s 慢速蠕行下限，避免在无碰撞窄通道重启时把起步速度乘衰至零。
-      constexpr double kSlowdownCrawlFloorMps = 0.35;
+      // kSlowdown 表示预测无碰撞但靠近墙面（如 0.80 m 窄隧道）：参考前瞻已按 prev_horizon_scale
+      // 缩放，此处仅叠加新增降速增量以避免 scale^2 双重乘衰；正净空窄道保留 0.85 m/s 通行下限。
+      const double floor_mps =
+          rollout_safety.min_footprint_clearance_m >= 0.0 ? 0.85 : 0.35;
+      const double incremental_scale = std::clamp(
+          rollout_safety.speed_scale / std::max(0.25, prev_horizon_scale), 0.50, 1.0);
       const double linear_speed = scaled_target.head<2>().norm();
-      if (linear_speed > kSlowdownCrawlFloorMps) {
+      if (incremental_scale < 1.0 - 1e-6 && linear_speed > floor_mps) {
         const double target_speed =
-            std::max(kSlowdownCrawlFloorMps,
-                     linear_speed * rollout_safety.speed_scale);
+            std::max(floor_mps, linear_speed * incremental_scale);
         scaled_target.head<2>() *= (target_speed / linear_speed);
       }
     } else {
@@ -461,16 +464,17 @@ void AtsSwerveMpcNode::onControlTimer() {
         last_control_, terminal_approach_distance, terminal_approach_time_constant_);
     if (!open_spinning_terminal &&
         terminal_approach_distance <= goal_position_tolerance_) {
-      // Once translation has reached the endpoint, the physical chassis still
-      // needs braking distance for its stationary yaw tail. Waiting until the
-      // yaw tolerance is reached can overshoot a footprint-checked terminal
-      // orientation (d26). Reuse the configured approach time constant and
-      // preserve the existing angular acceleration limit during deceleration.
+      // 终点原地对角改用基于 max_awz 的角制动包络与 0.25 s 紧角时间常数，
+      // 避免复用平移 1.2 s 滞后时间常数拖慢对角，同时保持无超调刹停。
+      const double max_awz = std::max(0.5, controller_->config().max_awz);
       const double deceleration_floor = std::max(
           0.0, std::abs(snapshot.last_control_before_solve(2)) -
-                   controller_->config().max_awz * snapshot.first_step_dt);
-      const double yaw_rate_limit = std::max(
-          goal_yaw_error / terminal_approach_time_constant_, deceleration_floor);
+                   max_awz * snapshot.first_step_dt);
+      constexpr double kTerminalYawTauSec = 0.25;
+      const double brake_envelope = std::min(
+          goal_yaw_error / kTerminalYawTauSec,
+          std::sqrt(2.0 * 0.70 * max_awz * std::max(0.0, goal_yaw_error)));
+      const double yaw_rate_limit = std::max(brake_envelope, deceleration_floor);
       last_control_(2) = std::clamp(last_control_(2), -yaw_rate_limit, yaw_rate_limit);
     }
     if (!result.controls.empty()) {
@@ -478,6 +482,74 @@ void AtsSwerveMpcNode::onControlTimer() {
       controller_->commitWarmControls(result.controls);
     }
   }
+  // X 型全向轮在 20° 折坡棱线（±45° 对角轮指令为零或被动滚子平行坡面）或陡坡末端低速区
+  // 可能静滞驻停；开阔区叠加安全偏航脱死区，窄区纯平移（wz=0）脱困，均经 rollout 安全门复核。
+  if (isOmniXChassis(controller_->config()) && active_map_snapshot &&
+      terminal_approach_distance > goal_position_tolerance_ &&
+      (rollout_safety.level == RolloutSafetyLevel::kSafe || rollout_safety.level == RolloutSafetyLevel::kSlowdown)) {
+    const double cmd_v = last_control_.head<2>().norm(), meas_v = measured_velocity.head<2>().norm();
+    const bool near_diag =
+        std::abs(std::abs(last_control_(0)) - std::abs(last_control_(1))) < 0.35 * cmd_v;
+    const bool diag_stalled = cmd_v >= 0.06 && meas_v <= std::min(0.06, 0.30 * cmd_v) &&
+        std::abs(measured_velocity(2)) <= 0.15 && (near_diag || meas_v <= 0.03);
+    const double ct = std::cos(snapshot_from_odom(2)), st = std::sin(snapshot_from_odom(2));
+    const bool rot_safe = checkSnapshotRotatingFootprintSafe(*active_map_snapshot,
+        ct * current(0) - st * current(1) + snapshot_from_odom(0),
+        st * current(0) + ct * current(1) + snapshot_from_odom(1),
+        footprint_length_, footprint_width_, footprint_safety_margin_, 0.12);
+    const auto tryDither = [&](double sgn, Control &out_cmd, double &out_clr) -> bool {
+      const double ang = (!rot_safe && near_diag) ? (sgn * 0.45) : 0.0;
+      const double ca = std::cos(ang), sa = std::sin(ang);
+      const double scale = (cmd_v > 1e-3 && cmd_v < 0.55) ? (0.55 / cmd_v) : 1.0;
+      Control cand;
+      cand(0) = scale * (ca * last_control_(0) - sa * last_control_(1));
+      cand(1) = scale * (sa * last_control_(0) + ca * last_control_(1));
+      cand(2) = rot_safe ? std::clamp(sgn * 2.0, -controller_->config().max_wz, controller_->config().max_wz) : 0.0;
+      std::vector<State> states(5, current);
+      for (int k = 1; k <= 4; ++k) {
+        states[k] = Se2Model::dynamics(states[k - 1], cand, 0.05);
+      }
+      const auto ev = evaluateRolloutFootprintSafety(
+          *active_map_snapshot, snapshot_from_odom, states, 0.05);
+      out_clr = ev.min_footprint_clearance_m;
+      if ((ev.level == RolloutSafetyLevel::kSafe || ev.level == RolloutSafetyLevel::kSlowdown) &&
+          ev.min_footprint_clearance_m >= 0.02) {
+        out_cmd = controller_->clampBodyAndWheelLimits(
+            controller_->clampStepIncrement(cand, snapshot.last_control_before_solve, snapshot.first_step_dt));
+        return true;
+      }
+      return false;
+    };
+    if (omni_diag_dither_rem_sec_ > 0.0) {
+      omni_diag_dither_rem_sec_ = (meas_v > 0.32) ? 0.0
+          : std::max(0.0, omni_diag_dither_rem_sec_ - snapshot.first_step_dt);
+      if (omni_diag_dither_rem_sec_ > 0.0) {
+        Control dither_cmd;
+        double clr = 0.0;
+        if (tryDither(omni_diag_dither_sign_, dither_cmd, clr)) {
+          last_control_ = dither_cmd;
+        } else if (tryDither(-omni_diag_dither_sign_, dither_cmd, clr)) {
+          omni_diag_dither_sign_ = -omni_diag_dither_sign_;
+          last_control_ = dither_cmd;
+        } else {
+          omni_diag_dither_rem_sec_ = 0.0;
+        }
+      }
+    } else if (diag_stalled) {
+      if ((omni_diag_stall_sec_ += snapshot.first_step_dt) >= 0.45) {
+        omni_diag_stall_sec_ = 0.0;
+        Control cmd_pos, cmd_neg;
+        double clr_pos = -1.0, clr_neg = -1.0;
+        const bool ok_pos = tryDither(1.0, cmd_pos, clr_pos);
+        const bool ok_neg = tryDither(-1.0, cmd_neg, clr_neg);
+        if (ok_pos || ok_neg) {
+          omni_diag_dither_sign_ = (ok_pos && (!ok_neg || clr_pos >= clr_neg)) ? 1.0 : -1.0;
+          omni_diag_dither_rem_sec_ = 0.75;
+          last_control_ = (omni_diag_dither_sign_ > 0.0) ? cmd_pos : cmd_neg;
+        }
+      }
+    } else { omni_diag_stall_sec_ = std::max(0.0, omni_diag_stall_sec_ - snapshot.first_step_dt); }
+  } else { omni_diag_stall_sec_ = omni_diag_dither_rem_sec_ = 0.0; }
   const auto command_publish_start = std::chrono::steady_clock::now();
   publishCommand(last_control_);
   recordTiming(telemetry, ControlCycleTimingStage::kCommandPublish,
@@ -698,6 +770,8 @@ void AtsSwerveMpcNode::dumpControlTelemetry(
  */
 void AtsSwerveMpcNode::publishZeroCommandForFailure(const char *reason_zh) {
   last_control_.setZero();
+  omni_diag_stall_sec_ = 0.0;
+  omni_diag_dither_rem_sec_ = 0.0;
   idle_spin_anchor_xy_.reset();
   last_control_update_stamp_.reset();
   last_control_update_steady_.reset();
@@ -892,6 +966,8 @@ void AtsSwerveMpcNode::engageFailStop(
     command_delay_history_.clear();
   }
   last_control_.setZero();
+  omni_diag_stall_sec_ = 0.0;
+  omni_diag_dither_rem_sec_ = 0.0;
   idle_spin_anchor_xy_.reset();
   last_control_update_stamp_.reset();
   last_control_update_steady_.reset();
