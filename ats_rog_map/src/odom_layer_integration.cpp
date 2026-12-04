@@ -423,8 +423,18 @@ OdomLayerFrameStats integrateOdomLayerFrame(
       ++stats.non_obstacle;
     }
     else if (state == ColumnState::kFree) {
-      stats.ray_cleared_cells += layer.observeFree(x, y, stamp, frame_dt) ? 1U : 0U;
-      ++stats.non_obstacle;
+      // Do not let grazing rays over a >robot_height wall/curb top (e.g. 0.34 m tunnel wall
+      // while the robot is on the lower floor) overwrite a previously confirmed occupied wall.
+      const auto * lc = layer.cell(x, y);
+      const auto cg = columns.ground(x, y);
+      const bool high_wall_top = lc != nullptr &&
+        lc->state == OdomCellState::kOccupied &&
+        std::isfinite(robot_ground[2]) && cg.has_value() &&
+        *cg > robot_ground[2] + gc.robot_height;
+      if (!high_wall_top) {
+        stats.ray_cleared_cells += layer.observeFree(x, y, stamp, frame_dt) ? 1U : 0U;
+        ++stats.non_obstacle;
+      }
     }
     else {layer.invalidateFree(x, y, stamp);}
   }

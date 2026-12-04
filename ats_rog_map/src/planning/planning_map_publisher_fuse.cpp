@@ -434,6 +434,8 @@ void PlanningMapPublisher::processProjection(
     }
     OdomLayerStore::filterIsolatedOccupiedSpeckles(
       global_grid->data, global_grid->info.width, global_grid->info.height, 2, occ_thr);
+    OdomLayerStore::fillIsolatedUnknownGaps(
+      global_grid->data, global_grid->info.width, global_grid->info.height);
   }
   const builtin_interfaces::msg::Time publication_stamp = now();
   const auto publication_sequence = map_status_sequence_ + 1U;

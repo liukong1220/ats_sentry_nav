@@ -562,10 +562,10 @@ bool GroundProjectionFusion::fuse(
           known_free = true;
           corridor_static_free = true;
         } else if (rog_value >= 0) {
-          // Suppress terrain_analysis_ext's <=10 cm overhang bleed at tunnel/overpass mouths
+          // Suppress terrain_analysis_ext's <=20 cm overhang bleed at tunnel/overpass mouths
           // strictly on cells that odom_layer has already verified as known-free (rog_value == 0).
           const int halo_cells = std::max(
-            1, std::min(2, static_cast<int>(std::lround(0.10 / out_res))));
+            1, std::min(4, static_cast<int>(std::lround(0.20 / out_res))));
           for (int hy = -halo_cells; hy <= halo_cells && !corridor_static_free; ++hy) {
             for (int hx = -halo_cells; hx <= halo_cells; ++hx) {
               if (hx == 0 && hy == 0) {continue;}

@@ -694,6 +694,57 @@ int main(int argc, char **argv) {
           traversabilityOverheadHeight > 0.04 &&
           std::isfinite(traversabilityOverheadHeight);
       const double body_max_rel = traversabilityOverheadHeight - 0.030;
+      if (use_slab_overhead) {
+        // Floating tunnel-lintel front faces without floor points in their 3x3 window self-anchor
+        // planarVoxelElev to the lintel underside, turning its vertical thickness into a false
+        // 51..63% obstacle stripe. Propagate adjacent non-obstacle floor strictly into cells whose
+        // lowest return clears neighbor_floor + body_max_rel (zero <=0.219 m body hits); the
+        // underside slab test below still enforces the strict traversabilityOverheadHeight gate.
+        std::vector<float> min_cz(planarVoxelNum, std::numeric_limits<float>::infinity());
+        std::vector<uint8_t> has_body(planarVoxelNum, 0U);
+        for (int i = 0; i < planarVoxelNum; ++i) {
+          for (float pz : planarCenterPointElev[i]) {
+            min_cz[i] = std::min(min_cz[i], pz);
+            const double rel = static_cast<double>(pz) - static_cast<double>(planarVoxelElev[i]);
+            if (rel >= traversabilitySafeHeightThre && rel <= body_max_rel) {
+              has_body[i] = 1U;
+            }
+          }
+        }
+        for (int pass = 0; pass < 3; ++pass) {
+          std::vector<float> next_elev = planarVoxelElev;
+          bool changed = false;
+          for (int ix = 0; ix < planarVoxelWidth; ++ix) {
+            for (int iy = 0; iy < planarVoxelWidth; ++iy) {
+              const int ind = planarVoxelWidth * ix + iy;
+              if (!std::isfinite(min_cz[ind])) {continue;}
+              float best = planarVoxelElev[ind];
+              for (int dx = -1; dx <= 1; ++dx) {
+                const int nx = ix + dx;
+                if (nx < 0 || nx >= planarVoxelWidth) {continue;}
+                for (int dy = -1; dy <= 1; ++dy) {
+                  if (dx == 0 && dy == 0) {continue;}
+                  const int ny = iy + dy;
+                  if (ny < 0 || ny >= planarVoxelWidth) {continue;}
+                  const int nb = planarVoxelWidth * nx + ny;
+                  if (planarPointElev[nb].empty() || has_body[nb]) {continue;}
+                  if (static_cast<double>(min_cz[ind]) - static_cast<double>(planarVoxelElev[nb]) >
+                          body_max_rel && planarVoxelElev[nb] < best) {
+                    best = planarVoxelElev[nb];
+                  }
+                }
+              }
+              if (best < planarVoxelElev[ind] - 1e-4f) {
+                next_elev[ind] = best;
+                has_body[ind] = 0U;
+                changed = true;
+              }
+            }
+          }
+          planarVoxelElev.swap(next_elev);
+          if (!changed) {break;}
+        }
+      }
       const double slab_top_rel = traversabilityOverheadHeight + 0.045;
       for (int i = 0; i < terrainCloudSize; i++) {
         point = terrainCloud->points[i];
