@@ -114,9 +114,11 @@ void MincoPlannerNode::ingestMapSnapshot(
         const GridOccupancyPolicy opt_policy{obstacle_value_threshold_, false};
         const auto global_blocked_sq =
           computeBlockedSquaredDistanceCells(*snapshot->global_grid, opt_policy);
+        const double guide_half_width_floor =
+          0.5 * std::max(0.0, std::min(footprint_params_.length, footprint_params_.width));
         guide_blocked = isOptimisticPathBlocked(
           remaining, *snapshot->global_grid, global_blocked_sq, snapshot->grid,
-          obstacle_value_threshold_, inscribed_footprint_radius_);
+          obstacle_value_threshold_, guide_half_width_floor);
         if (guide_blocked) {
           retain_reason = "optimistic global guide newly obstructed";
         }

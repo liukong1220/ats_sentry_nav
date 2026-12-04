@@ -30,6 +30,18 @@ void YawSplinePlanner::apply(
     // starting immediately at t = 0 so MPC executes nonzero wz right away rather than waiting
     // for the 1.5 cm terminal position handoff disk.
     const double start = normalizeAngle(initial_yaw);
+    if (trajectory.points.size() <= 2U &&
+      std::hypot(
+        trajectory.points.back().x - trajectory.points.front().x,
+        trajectory.points.back().y - trajectory.points.front().y) <= 1e-4)
+    {
+      trajectory.points.resize(1U);
+      trajectory.points.front().t = 0.0;
+      trajectory.points.front().yaw = start;
+      trajectory.points.front().yaw_rate = 0.0;
+      appendTerminalGoalYawTransition(trajectory, goal_yaw);
+      return;
+    }
     const double delta = shortestAngularDistance(start, goal_yaw);
     double required_duration = params_.yaw_rate_limit > 1e-6
       ? 1.875 * std::abs(delta) / params_.yaw_rate_limit
@@ -497,39 +509,51 @@ void YawSplinePlanner::appendTerminalGoalYawTransition(
   }
 
   const double yaw_rate_limit = std::max(1e-3, params_.yaw_rate_limit);
-  double duration = 1.875 * std::abs(delta) / yaw_rate_limit;
-  if (params_.yaw_acceleration_limit > 0.0) {
-    // 五次 smoothstep 的峰值角加速度为 5.7735 * |delta| / T^2；小角度时只按角速度
-    // 定时长会让角加速度远超 MPC max_awz。
-    duration = std::max(
-      duration, std::sqrt(5.7735 * std::abs(delta) / params_.yaw_acceleration_limit));
-  }
-  const double sample_period = std::max(0.01, params_.terminal_yaw_sample_period);
+  const double a_eff = params_.yaw_acceleration_limit > 0.0
+    ? std::max(0.2, 0.85 * params_.yaw_acceleration_limit)
+    : std::max(0.5, 2.0 * yaw_rate_limit);
+  const double dist = std::abs(delta);
+  const double sign = delta >= 0.0 ? 1.0 : -1.0;
+  const double t_acc = std::min(yaw_rate_limit / a_eff, std::sqrt(dist / a_eff));
+  const double v_peak = a_eff * t_acc;
+  const double d_acc = 0.5 * a_eff * t_acc * t_acc;
+  const double t_cruise = std::max(0.0, (dist - 2.0 * d_acc) / std::max(1e-6, v_peak));
+  const double duration = std::max(1e-3, 2.0 * t_acc + t_cruise);
+  const double sample_period = std::min(std::max(0.01, params_.terminal_yaw_sample_period), 0.05);
   const int sample_count = std::max(
     2, static_cast<int>(std::ceil(duration / sample_period)));
 
   trajectory.points.reserve(trajectory.points.size() + static_cast<std::size_t>(sample_count));
   for (int index = 1; index <= sample_count; ++index) {
-    const double u = static_cast<double>(index) / static_cast<double>(sample_count);
-    const double u2 = u * u;
-    const double u3 = u2 * u;
-    const double u4 = u3 * u;
-    const double u5 = u4 * u;
-    const double blend = 10.0 * u3 - 15.0 * u4 + 6.0 * u5;
-    const double blend_rate = (30.0 * u2 - 60.0 * u3 + 30.0 * u4) / duration;
+    const double tau = duration * static_cast<double>(index) / static_cast<double>(sample_count);
+    double theta = 0.0;
+    double omega = 0.0;
+    if (tau <= t_acc) {
+      theta = 0.5 * a_eff * tau * tau;
+      omega = a_eff * tau;
+    } else if (tau <= t_acc + t_cruise) {
+      theta = d_acc + v_peak * (tau - t_acc);
+      omega = v_peak;
+    } else {
+      const double rem = std::max(0.0, duration - tau);
+      theta = dist - 0.5 * a_eff * rem * rem;
+      omega = a_eff * rem;
+    }
 
     ReferencePoint point = terminal;
-    point.t = terminal.t + duration * u;
+    point.t = terminal.t + tau;
     point.s = terminal.s;
     point.v = 0.0;
     point.vx = 0.0;
     point.vy = 0.0;
     point.ax = 0.0;
     point.ay = 0.0;
-    point.yaw = normalizeAngle(terminal.yaw + delta * blend);
-    point.yaw_rate = delta * blend_rate;
+    point.yaw = normalizeAngle(terminal.yaw + sign * theta);
+    point.yaw_rate = sign * omega;
     trajectory.points.push_back(point);
   }
+  trajectory.points.back().yaw = normalizeAngle(goal_yaw);
+  trajectory.points.back().yaw_rate = 0.0;
 }
 
 void YawSplinePlanner::applyGoalHeading(

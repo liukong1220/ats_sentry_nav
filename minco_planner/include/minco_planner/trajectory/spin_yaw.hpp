@@ -78,16 +78,44 @@ inline bool appendSpinTerminalGoal(
   }
   if (params.align_terminal_yaw) {
     const double delta = wrapAngle(goal_yaw - trajectory.points.back().yaw);
-    const double duration = std::max(
-      1.875 * std::abs(delta) / params.blend_rate_limit,
-      std::sqrt((10.0 / std::sqrt(3.0)) * std::abs(delta) / params.angular_accel));
-    if (!append_phase(duration, [delta](auto & point, const auto & start, double span, double u) {
-        const double blend = u * u * u * (10.0 - 15.0 * u + 6.0 * u * u);
-        point.yaw = wrapAngle(start.yaw + delta * blend);
-        point.yaw_rate = delta * 30.0 * u * u * (1.0 - u) * (1.0 - u) / span;
-      }))
-    {
-      return false;
+    const double dist = std::abs(delta);
+    if (dist > 1e-4) {
+      const double sign = delta >= 0.0 ? 1.0 : -1.0;
+      const double v_max = std::max(0.1, params.blend_rate_limit);
+      const double a_eff = std::max(0.2, 0.85 * params.angular_accel);
+      const double t_acc = std::min(v_max / a_eff, std::sqrt(dist / a_eff));
+      const double v_peak = a_eff * t_acc;
+      const double d_acc = 0.5 * a_eff * t_acc * t_acc;
+      const double t_cruise = std::max(0.0, (dist - 2.0 * d_acc) / std::max(1e-6, v_peak));
+      const double duration = 2.0 * t_acc + t_cruise;
+      const double align_dt = std::min(sample_period, 0.05);
+      const double count = std::max(2.0, std::ceil(duration / align_dt));
+      if (!std::isfinite(count) || count > 10000.0) {
+        return false;
+      }
+      const ReferencePoint start = trajectory.points.back();
+      for (std::size_t i = 1; i <= static_cast<std::size_t>(count); ++i) {
+        const double tau = duration * static_cast<double>(i) / count;
+        double theta = 0.0;
+        double omega = 0.0;
+        if (tau <= t_acc) {
+          theta = 0.5 * a_eff * tau * tau;
+          omega = a_eff * tau;
+        } else if (tau <= t_acc + t_cruise) {
+          theta = d_acc + v_peak * (tau - t_acc);
+          omega = v_peak;
+        } else {
+          const double rem = std::max(0.0, duration - tau);
+          theta = dist - 0.5 * a_eff * rem * rem;
+          omega = a_eff * rem;
+        }
+        ReferencePoint point = start;
+        point.t = start.t + tau;
+        point.v = point.vx = point.vy = point.ax = point.ay = 0.0;
+        point.yaw = wrapAngle(start.yaw + sign * theta);
+        point.yaw_rate = sign * omega;
+        trajectory.points.push_back(point);
+      }
     }
     trajectory.points.back().yaw = wrapAngle(goal_yaw);
   }

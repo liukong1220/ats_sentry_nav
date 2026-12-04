@@ -64,12 +64,8 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
       std::hypot(
         start.pose.position.x - mapless_stall_origin_->x,
         start.pose.position.y - mapless_stall_origin_->y) >= 0.35;
-    const bool rotated_short =
-      std::abs(std::remainder(cur_start_yaw - mapless_stall_yaw_, 2.0 * M_PI)) >= 0.35;
-    if (moved_short || rotated_short) {
-      if (moved_short) {
-        mapless_stall_origin_ = start.pose.position;
-      }
+    if (moved_short) {
+      mapless_stall_origin_ = start.pose.position;
       mapless_stall_yaw_ = cur_start_yaw;
       mapless_stall_time_ = now_steady;
       mapless_consecutive_rejects_ = 0;
@@ -77,7 +73,7 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
     const bool moved_long = !mapless_long_stall_origin_ ||
       std::hypot(
         start.pose.position.x - mapless_long_stall_origin_->x,
-        start.pose.position.y - mapless_long_stall_origin_->y) >= 1.10;
+        start.pose.position.y - mapless_long_stall_origin_->y) >= 2.50;
     if (moved_long) {
       mapless_long_stall_origin_ = start.pose.position;
       mapless_long_stall_time_ = now_steady;
@@ -96,27 +92,18 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
           last_unknown_frontier_->x - start.pose.position.x);
         const double lidar_look_yaw = std::remainder(
           cur_start_yaw + *lidar_fov_offset, 2.0 * M_PI);
-        // A 30-deg tilted Mid-360 only has dense near-floor coverage within ~25 deg of its
-        // primary observation bearing; outside ~0.45 rad, side-lobe floor blind spots exceed 1 m.
-        facing_frontier = std::abs(std::remainder(f_yaw - lidar_look_yaw, 2.0 * M_PI)) <= 0.45;
+        facing_frontier = std::abs(std::remainder(f_yaw - lidar_look_yaw, 2.0 * M_PI)) <= 0.85;
       }
-    }
-    // Do not accumulate the short frontier-stall timer while the tilted LiDAR is still
-    // turning toward the unknown frontier; require a full observation dwell while facing it.
-    if (!facing_frontier) {
-      mapless_stall_time_ = now_steady;
-      mapless_stall_yaw_ = cur_start_yaw;
     }
     const double stall_elapsed =
       std::chrono::duration<double>(now_steady - mapless_stall_time_).count();
     const double long_stall_elapsed =
       std::chrono::duration<double>(now_steady - mapless_long_stall_time_).count();
-    // Never ban a frontier prematurely on stall=0.00s / facing=0 while the robot is still
-    // turning to inspect it; only hard-escape after 24 s of zero net 1.1 m displacement.
-    if ((stall_elapsed > 4.0 && facing_frontier && frontier_near) ||
-      (long_stall_elapsed > 14.0 && facing_frontier && frontier_near) ||
-      long_stall_elapsed > 24.0 ||
-      (mapless_consecutive_rejects_ >= 6 && stall_elapsed >= 4.0 &&
+    if ((stall_elapsed > 3.5 && facing_frontier && frontier_near) ||
+      (stall_elapsed > 6.0 && frontier_near) ||
+      (long_stall_elapsed > 10.0 && facing_frontier && frontier_near) ||
+      long_stall_elapsed > 14.0 ||
+      (mapless_consecutive_rejects_ >= 6 && stall_elapsed >= 3.5 &&
         facing_frontier && frontier_near))
     {
       const auto addTaboo = [&](double tx, double ty) {
@@ -146,13 +133,11 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
           }
           if (unknown_start_s >= 0.0) {
             const double u_s = s_acc - unknown_start_s;
-            // Offset taboo centers slightly inside the unknown zone (+0.35 m) so sealing a
-            // cliff edge never spills over into a parallel adjacent narrow corridor.
-            if (u_s >= 0.35 + static_cast<double>(added_along_unknown) * 0.70) {
+            // Only stamp taboo near the stalled frontier (<= 2.2 m from start, <= 2 circles).
+            if (u_s >= 0.35 + static_cast<double>(added_along_unknown) * 0.70 &&
+              std::hypot(p1.x - start.pose.position.x, p1.y - start.pose.position.y) <= 2.2) {
               addTaboo(p1.x, p1.y);
-              if (++added_along_unknown >= 4) {
-                break;
-              }
+              if (++added_along_unknown >= 2) {break;}
             }
           }
         }
@@ -386,13 +371,21 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
       const double cache_clr = std::min(
         half_width_floor,
         std::max(half_width_floor, global_route_->clearance - 1e-3));
+      int sx = 0, sy = 0;
+      std::int8_t sv = -1;
+      const bool start_in_escape =
+        sampleOccupancyGridCell(raw_g, start.pose.position.x, start.pose.position.y, sv, &sx, &sy) &&
+        !hasGridClearance(raw_g, sx, sy, cache_clr, optimistic_policy);
       for (std::size_t i = 1U; i < candidate.poses.size() && !blocked; ++i) {
         const auto & p = candidate.poses[i].pose.position;
         int gx = 0, gy = 0;
         std::int8_t gval = -1;
         if (sampleOccupancyGridCell(raw_g, p.x, p.y, gval, &gx, &gy)) {
+          const bool in_escape_prefix = start_in_escape &&
+            std::hypot(p.x - start.pose.position.x, p.y - start.pose.position.y) <= 0.35;
           if (gval >= obstacle_value_threshold_ ||
-            !hasGridClearance(raw_g, gx, gy, cache_clr, optimistic_policy))
+            (!in_escape_prefix &&
+              !hasGridClearance(raw_g, gx, gy, cache_clr, optimistic_policy)))
           {
             blocked = true; blocked_pt = p; break;
           }
@@ -421,8 +414,9 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
           std::hypot(
             start.pose.position.x - mapless_long_stall_origin_->x,
             start.pose.position.y - mapless_long_stall_origin_->y) < 1.80;
-        if (mapless_optimistic_obstructed_count_ >= 3 && oscillating_locally &&
-          blocked_pt && frontier_taboo_.size() < 8U)
+        if (mapless_optimistic_obstructed_count_ >= 3 &&
+          (mapless_optimistic_obstructed_count_ % 3 == 0) && oscillating_locally &&
+          blocked_pt && frontier_taboo_.size() < 20U)
         {
           bool dup = false;
           for (const auto & e : frontier_taboo_) {
@@ -522,7 +516,7 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
           half_width_floor, inscribed_footprint_radius_ - 0.5 * coarse_res);
         if (clearance_relaxation_enabled_ &&
           tight_clr + 1e-6 < global_floor &&
-          (!best.success || best.length > straight_dist * 1.35 + 1.0))
+          (!best.success || best.length > straight_dist * 1.15 + 0.5 || best_known < 1.5))
         {
           // On a 5 cm axis-aligned tunnel, 0.3055 m still snaps to 7 cells (0.35 m), so 1
           // quantized wall pixel (6 cells = 0.300 m, continuous clearance 0.325 m) falsely seals
@@ -533,7 +527,7 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
           if (tight.success &&
             (!best.success ||
               (tight.clearance >= tight_clr - 0.015 &&
-                tight.length * 1.15 + 1.5 < best.length)))
+                tight.length * 1.10 + 1.0 < best.length)))
           {
             best = std::move(tight);
           }
@@ -557,13 +551,13 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
     // Keep a verified known-free route once frontier taboo or >= 2 optimistic obstructions hit
     // (preventing outer-wall gap ping-pong); otherwise allow much shorter unknown shortcuts.
     if (!optimistic_result.success ||
-      (frontier_taboo_.empty() && mapless_optimistic_obstructed_count_ < 2 &&
+      (frontier_taboo_.empty() && mapless_optimistic_obstructed_count_ == 0 &&
         optimistic_result.length > straight_dist * 1.65 + 2.0))
     {
       GridSearchResult opt_candidate = selectGlobalLadder(false, goal);
       if (opt_candidate.success &&
         (!optimistic_result.success ||
-          opt_candidate.length * 1.35 + 2.5 < optimistic_result.length))
+          opt_candidate.length * 1.50 + 3.0 < optimistic_result.length))
       {
         optimistic_result = std::move(opt_candidate);
         route_is_known_only = false;
@@ -727,7 +721,7 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
   auto isYawTurnFootprintFree = [&](double tx, double ty, double from_yaw, double to_yaw,
       const FootprintSafetyParams & check_fp) -> bool {
       const double delta = std::remainder(to_yaw - from_yaw, 2.0 * M_PI);
-      const int steps = std::max(1, static_cast<int>(std::ceil(std::abs(delta) / 0.25)));
+      const int steps = std::max(1, static_cast<int>(std::ceil(std::abs(delta) / 0.10)));
       for (int s = 1; s <= steps; ++s) {
         const double ratio = static_cast<double>(s) / static_cast<double>(steps);
         const double y_sample = std::remainder(from_yaw + delta * ratio, 2.0 * M_PI);
@@ -766,53 +760,62 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
       }
       const double step_yaw = std::remainder(
         start_yaw + std::clamp(yaw_err, -1.8, 1.8), 2.0 * M_PI);
-      // Prefer stepping slightly into open known space (away from or sideways to the frontier)
-      // where the full rotational sweep from start_yaw to step_yaw clears walls with extra margin
-      // (> 1 planning cell) so 5 cm grid quantization never lets a blind-spot spin graze a wall.
-      FootprintSafetyParams scan_turn_fp = footprint_params_;
-      scan_turn_fp.safety_margin += 0.06;
-      const double step_radii[6] = {0.20, 0.35, 0.50, 0.75, 1.00, 0.16};
+      // Pass 0: open space (+6 cm margin); Pass 1: exact nominal footprint against unknown only
+      // (both passes require >= +8 cm real-wall rotating clearance so scan-turn never wedges in tunnels).
+      const double wall_turn_r = std::hypot(
+        0.5 * footprint_params_.length + footprint_params_.safety_margin,
+        0.5 * footprint_params_.width + footprint_params_.safety_margin) + 0.08;
+      const double open_r[6] = {0.20, 0.35, 0.50, 0.75, 1.00, 0.16};
+      const double tight_r[4] = {0.06, 0.10, 0.14, 0.0};
       const double angle_offsets[8] = {
-        M_PI, 0.75 * M_PI, -0.75 * M_PI, 0.5 * M_PI, -0.5 * M_PI,
-        0.25 * M_PI, -0.25 * M_PI, 0.0};
-      for (double sr : step_radii) {
-        for (double off : angle_offsets) {
-          const double th = dep_yaw + off;
-          const double tx = start.pose.position.x + sr * std::cos(th);
-          const double ty = start.pose.position.y + sr * std::sin(th);
-          std::int8_t lv = -1;
-          if (!sampleOccupancyGridCell(grid, tx, ty, lv) || lv < 0 ||
-            lv >= obstacle_value_threshold_)
-          {
-            continue;
-          }
-          if (!isYawTurnFootprintFree(tx, ty, start_yaw, step_yaw, scan_turn_fp)) {
-            continue;
-          }
-          geometry_msgs::msg::PoseStamped turn_pose = start;
-          turn_pose.header = grid.header;
-          turn_pose.pose.position.x = tx;
-          turn_pose.pose.position.y = ty;
-          turn_pose.pose.orientation.x = 0.0;
-          turn_pose.pose.orientation.y = 0.0;
-          turn_pose.pose.orientation.z = std::sin(step_yaw * 0.5);
-          turn_pose.pose.orientation.w = std::cos(step_yaw * 0.5);
-          double local_clr = used_clearance;
-          GridSearchResult turn_attempt = runGraphSearch(
-            grid, start, turn_pose, true, local_clr, squared, false);
-          if (turn_attempt.success && turn_attempt.path.poses.size() >= 2U) {
-            turn_attempt.partial = true;
-            turn_attempt.scan_turn = true;
-            turn_attempt.path.poses.back().pose.orientation = turn_pose.pose.orientation;
-            used_clearance = turn_attempt.clearance;
-            if (local_anchor_out) {
-              *local_anchor_out = turn_pose;
+        M_PI, 0.75 * M_PI, -0.75 * M_PI, 0.5 * M_PI, -0.5 * M_PI, 0.25 * M_PI, -0.25 * M_PI, 0.0};
+      for (int pass = 0; pass < 2; ++pass) {
+        FootprintSafetyParams scan_turn_fp = footprint_params_;
+        if (pass == 0) {scan_turn_fp.safety_margin += 0.06;}
+        const double * radii = (pass == 0) ? open_r : tight_r;
+        for (int ri = 0; ri < (pass == 0 ? 6 : 4); ++ri) {
+          const double sr = radii[ri];
+          for (int oi = 0; oi < (sr <= 1e-6 ? 1 : 8); ++oi) {
+            const double th = dep_yaw + angle_offsets[oi];
+            const double tx = start.pose.position.x + sr * std::cos(th);
+            const double ty = start.pose.position.y + sr * std::sin(th);
+            int tgx = 0, tgy = 0;
+            std::int8_t lv = -1;
+            if (!sampleOccupancyGridCell(grid, tx, ty, lv, &tgx, &tgy) || lv < 0 ||
+              lv >= obstacle_value_threshold_ ||
+              !hasGridClearance(grid, tgx, tgy, wall_turn_r, optimistic_policy) ||
+              !isYawTurnFootprintFree(tx, ty, start_yaw, step_yaw, scan_turn_fp) ||
+              (sr > 1e-6 && !isYawTurnFootprintFree(0.5 * (start.pose.position.x + tx),
+                0.5 * (start.pose.position.y + ty), start_yaw, step_yaw, scan_turn_fp))) {continue;}
+            geometry_msgs::msg::PoseStamped turn_pose = start;
+            turn_pose.header = grid.header;
+            turn_pose.pose.position.x = tx;
+            turn_pose.pose.position.y = ty;
+            turn_pose.pose.orientation.x = turn_pose.pose.orientation.y = 0.0;
+            turn_pose.pose.orientation.z = std::sin(step_yaw * 0.5);
+            turn_pose.pose.orientation.w = std::cos(step_yaw * 0.5);
+            GridSearchResult turn_attempt;
+            if (sr <= 1e-6) {
+              turn_attempt.success = true;
+              turn_attempt.clearance = used_clearance;
+              turn_attempt.reason = "ok";
+              turn_attempt.path.header = grid.header;
+              turn_attempt.path.poses = {start, turn_pose};
+            } else {
+              double local_clr = used_clearance;
+              turn_attempt = runGraphSearch(grid, start, turn_pose, true, local_clr, squared, false);
             }
-            RCLCPP_INFO_THROTTLE(
-              get_logger(), *get_clock(), log_throttle_ms_,
-              "【无图盲区对准】沿全局路径起始方向短步转向 yaw=%.2f->%.2f rad (target=%.2f) 以扫描未知出口。",
-              start_yaw, step_yaw, dep_yaw);
-            return turn_attempt;
+            if (turn_attempt.success && turn_attempt.path.poses.size() >= 2U) {
+              turn_attempt.partial = turn_attempt.scan_turn = true;
+              turn_attempt.path.poses.back().pose.orientation = turn_pose.pose.orientation;
+              used_clearance = turn_attempt.clearance;
+              if (local_anchor_out) {*local_anchor_out = turn_pose;}
+              RCLCPP_INFO_THROTTLE(
+                get_logger(), *get_clock(), log_throttle_ms_,
+                "【无图盲区对准】沿全局路径起始方向短步转向 yaw=%.2f->%.2f rad (target=%.2f sr=%.2f) 以扫描未知出口。",
+                start_yaw, step_yaw, dep_yaw, sr);
+              return turn_attempt;
+            }
           }
         }
       }

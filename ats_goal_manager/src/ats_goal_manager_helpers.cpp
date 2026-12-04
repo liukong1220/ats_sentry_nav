@@ -252,6 +252,7 @@ bool AtsGoalManagerNode::candidateReferenceMapUsableLocked(
   bool safe = planningSnapshotReferenceSafe(
     *planning_snapshot_, validation_path, planning_snapshot_safety_params_);
   if (!safe && ego_blocked_escape_enabled_ &&
+    planner_ready_status_->gate_collision_count > 0U &&
     planner_ready_status_->yaw_authority != PlannerStatus::YAW_AUTHORITY_SPIN)
   {
     PlanningSnapshotEscapeParams escape_params;

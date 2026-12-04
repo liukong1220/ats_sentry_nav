@@ -891,14 +891,13 @@ void MincoPlannerNode::planGoal(
       map_snapshot->generation);
     return;
   }
-  EscapePrefixDecision escape_decision = safety.safe ?
-    EscapePrefixDecision{} :
-    evaluateEscapePrefix(reference.points, safety.collisions, escape_prefix_params_);
-  if (escape_decision.allowed &&
-    !escapePrefixContactAdmitted(
-      reference, escape_decision, footprint_params_, planning_grid, escape_prefix_params_))
-  {
-    // 前缀压进占据格超过深度上界：不是擦边接触，照旧 fail-closed。
+  // 滚动热替换或盲区扫描转向（scan_turn）禁止走脱困提交（scan_turn 必须严格零冲突）。
+  const bool allow_escape_eval = !safety.safe && !keep_active_reference && !search_result.scan_turn;
+  EscapePrefixDecision escape_decision = allow_escape_eval ?
+    evaluateEscapePrefix(reference.points, safety.collisions, escape_prefix_params_) :
+    EscapePrefixDecision{};
+  if (escape_decision.allowed && !escapePrefixContactAdmitted(
+      reference, escape_decision, footprint_params_, planning_grid, escape_prefix_params_)) {
     escape_decision.prefix_end = 0U;
     escape_decision.allowed = false;
   }
@@ -916,7 +915,9 @@ void MincoPlannerNode::planGoal(
     local_escape_goal_verified, rollingBudgetExceeded,
     reference, safety, selected_trace, has_spliced_tail, escape_decision);
 
-  if (!safety.safe && !publish_unsafe_trajectory_ && escape_decision.allowed) {
+  if (!safety.safe && !publish_unsafe_trajectory_ && !keep_active_reference &&
+    !search_result.scan_turn && escape_decision.allowed)
+  {
     // 车此刻就压在冲突区里，冲突集证明这条轨迹在有界前缀内驶出障碍并且不再驶回。
     // 继续拒绝只会让唯一能挪走车的执行器拿不到轨迹，参见 escape_prefix.hpp 的说明。
     RCLCPP_WARN_THROTTLE(

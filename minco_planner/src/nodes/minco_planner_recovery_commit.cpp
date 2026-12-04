@@ -339,16 +339,17 @@ void MincoPlannerNode::tryEscapePrefixAndLocalReverse(
   MincoOptimizationTrace & selected_trace, bool & has_spliced_tail,
   EscapePrefixDecision & escape_decision)
 {
-  // 贴障起步时 yaw 规划在起点就转向，角点扫进障碍，逃逸前缀的深度/扫掠两道上界都拒绝它。
-  // 换成"先保持起点 yaw 平移驶离再追回原 yaw"的候选，重新过同一套门禁与逃逸判据；
-  // 几何路径和终端 yaw 不变。只在逃逸开关打开且冲突紧贴起点时尝试。
-  if (!safety.safe && !escape_decision.allowed && escape_prefix_params_.enabled &&
+  // 贴障起步或起步即转角扫墙时，换成"先保持起点 yaw 平移驶离再追回原 yaw"的候选，
+  // 优先升级为零冲突或显著降低脱困前缀 yaw 扫掠（避免 MPC 因角点外摆触发 kUnsafeStop）。
+  const bool need_hold_yaw = !safety.safe && escape_prefix_params_.enabled &&
     !safety.collisions.empty() &&
+    (!escape_decision.allowed || escape_decision.prefix_yaw_sweep_rad > 0.05) &&
     std::min_element(
       safety.collisions.begin(), safety.collisions.end(),
       [](const CollisionSample & a, const CollisionSample & b) {
         return a.trajectory_index < b.trajectory_index;
-      })->trajectory_index == 0U)
+      })->trajectory_index <= 20U;
+  if (need_hold_yaw)
   {
     std::ostringstream tried;
     std::vector<double> hold_lengths {0.20, escape_prefix_params_.max_prefix_length_m};
@@ -378,7 +379,10 @@ void MincoPlannerNode::tryEscapePrefixAndLocalReverse(
         candidate_escape.prefix_end = 0U;
         candidate_escape.allowed = false;
       }
-      if (!candidate_safety.safe && !candidate_escape.allowed) {
+      const bool improves_escape = candidate_escape.allowed &&
+        (!escape_decision.allowed ||
+        candidate_escape.prefix_yaw_sweep_rad + 0.05 < escape_decision.prefix_yaw_sweep_rad);
+      if (!candidate_safety.safe && !improves_escape) {
         tried << hold_length << ":collisions=" << candidate_safety.collisions.size() <<
           ",prefix_end=" << candidate_escape.candidate_prefix_end <<
           ",yaw_sweep=" << candidate_escape.prefix_yaw_sweep_rad << ';';
@@ -386,9 +390,9 @@ void MincoPlannerNode::tryEscapePrefixAndLocalReverse(
       }
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), log_throttle_ms_,
-        "【脱困航向保持】接受：长度=%.2f m safe=%d 冲突=%zu 前缀末端=%zu。",
+        "【脱困航向保持】接受：长度=%.2f m safe=%d 冲突=%zu 前缀末端=%zu yaw_sweep=%.3f。",
         hold_length, candidate_safety.safe ? 1 : 0, candidate_safety.collisions.size(),
-        candidate_escape.prefix_end);
+        candidate_escape.prefix_end, candidate_escape.prefix_yaw_sweep_rad);
       reference = std::move(candidate);
       safety = candidate_safety;
       escape_decision = candidate_escape;
@@ -410,17 +414,22 @@ void MincoPlannerNode::tryEscapePrefixAndLocalReverse(
       [](const CollisionSample & a, const CollisionSample & b) {
         return a.trajectory_index < b.trajectory_index;
       })->trajectory_index;
-    if (earliest_conflict <= 12U && clearance_esdf && clearance_esdf->available()) {
+    if (earliest_conflict <= 24U && clearance_esdf && clearance_esdf->available()) {
       const double sx = start.pose.position.x;
       const double sy = start.pose.position.y;
       const double start_d = clearance_esdf->getDistance(sx, sy);
       std::vector<Eigen::Vector2d> dirs{
         Eigen::Vector2d(-std::cos(start_yaw), -std::sin(start_yaw)),
-        Eigen::Vector2d(std::cos(start_yaw), std::sin(start_yaw))};
+        Eigen::Vector2d(std::cos(start_yaw), std::sin(start_yaw)),
+        Eigen::Vector2d(-std::sin(start_yaw), std::cos(start_yaw)),
+        Eigen::Vector2d(std::sin(start_yaw), -std::cos(start_yaw))};
       const Eigen::Vector2d grad = clearance_esdf->getGradient(sx, sy);
       if (grad.norm() > 0.20) {
-        dirs.push_back(grad.normalized());
+        dirs.insert(dirs.begin(), grad.normalized());
       }
+      const double circum_radius = std::hypot(
+        0.5 * footprint_params_.length + footprint_params_.safety_margin,
+        0.5 * footprint_params_.width + footprint_params_.safety_margin);
       const std::array<double, 3> backoff_dists{0.25, 0.45, 0.65};
       bool escaped = false;
       for (const auto & dir : dirs) {
@@ -467,7 +476,17 @@ void MincoPlannerNode::tryEscapePrefixAndLocalReverse(
             pt.yaw_rate = 0.0;
             backoff.points.push_back(pt);
           }
-          if (!safety_checker_.check(backoff, planning_grid, clearance_esdf.get()).safe) {
+          const FootprintSafetyResult backoff_safety =
+            safety_checker_.check(backoff, planning_grid, clearance_esdf.get());
+          bool backoff_escape_ok = false;
+          if (!backoff_safety.safe && escape_prefix_params_.enabled) {
+            EscapePrefixDecision be = evaluateEscapePrefix(
+              backoff.points, backoff_safety.collisions, escape_prefix_params_);
+            backoff_escape_ok = be.allowed &&
+              escapePrefixContactAdmitted(
+                backoff, be, footprint_params_, planning_grid, escape_prefix_params_);
+          }
+          if (!backoff_safety.safe && !backoff_escape_ok) {
             continue;
           }
           geometry_msgs::msg::PoseStamped anchor_pose = start;
@@ -506,35 +525,97 @@ void MincoPlannerNode::tryEscapePrefixAndLocalReverse(
           if (!tail_traj.valid()) {
             continue;
           }
-          tail_traj.header.stamp = now();
-          planYaw(
-            tail_traj, *map_snapshot, start_yaw, tail_goal_yaw, tail_is_final,
-            exploration_lidar_fov);
-          ReferenceTrajectory combined = spliceReferenceTrajectories(
-            backoff, tail_traj, backoff.totalTime());
-          if (!combined.valid()) {
-            continue;
+          // 在开阔锚点（ad >= circum_radius + 0.01）允许原地先旋转至入洞/目标航向，再接剩余路径，
+          // 解决洞口近旁斜角起步无法在原位旋转的零冲突规划问题（如 T3 goal_34/goal_41）。
+          std::vector<double> anchor_yaws{start_yaw};
+          if (ad >= circum_radius + 0.01) {
+            if (std::abs(std::remainder(tail_goal_yaw - start_yaw, 2.0 * M_PI)) > 0.15) {
+              anchor_yaws.push_back(tail_goal_yaw);
+            }
+            const double opp_goal_yaw = std::remainder(tail_goal_yaw + M_PI, 2.0 * M_PI);
+            if (std::abs(std::remainder(opp_goal_yaw - start_yaw, 2.0 * M_PI)) > 0.15) {
+              anchor_yaws.push_back(opp_goal_yaw);
+            }
           }
-          annotateClearance(combined, *map_snapshot);
-          const FootprintSafetyResult combined_safety =
-            safety_checker_.check(combined, planning_grid, clearance_esdf.get());
-          if (!combined_safety.safe) {
-            continue;
+          for (const double anchor_yaw : anchor_yaws) {
+            ReferenceTrajectory backoff_with_turn = backoff;
+            const double dyaw = std::remainder(anchor_yaw - start_yaw, 2.0 * M_PI);
+            if (std::abs(dyaw) > 1e-3) {
+              const double w_lim = std::max(0.5, terminal_yaw_relocation_params_.yaw_rate_limit);
+              const double a_lim = std::max(0.5, 0.85 * yaw_planner_.params().yaw_acceleration_limit);
+              const double dist_y = std::abs(dyaw);
+              const double t_acc = std::min(w_lim / a_lim, std::sqrt(dist_y / a_lim));
+              const double v_pk = a_lim * t_acc;
+              const double d_acc = 0.5 * a_lim * t_acc * t_acc;
+              const double t_cr = std::max(0.0, (dist_y - 2.0 * d_acc) / std::max(1e-6, v_pk));
+              const double turn_dur = std::max(0.05, 2.0 * t_acc + t_cr);
+              const int turn_steps = std::max(2, static_cast<int>(std::ceil(turn_dur / 0.05)));
+              const ReferencePoint base_pt = backoff_with_turn.points.back();
+              const double sgn = dyaw >= 0.0 ? 1.0 : -1.0;
+              for (int tk = 1; tk <= turn_steps; ++tk) {
+                const double tau = turn_dur * static_cast<double>(tk) / static_cast<double>(turn_steps);
+                double th = 0.0, om = 0.0;
+                if (tau <= t_acc) { th = 0.5 * a_lim * tau * tau; om = a_lim * tau; }
+                else if (tau <= t_acc + t_cr) { th = d_acc + v_pk * (tau - t_acc); om = v_pk; }
+                else { const double rem = std::max(0.0, turn_dur - tau); th = dist_y - 0.5 * a_lim * rem * rem; om = a_lim * rem; }
+                ReferencePoint rp = base_pt;
+                rp.t = base_pt.t + tau;
+                rp.vx = rp.vy = rp.v = rp.ax = rp.ay = 0.0;
+                rp.yaw = std::remainder(start_yaw + sgn * th, 2.0 * M_PI);
+                rp.yaw_rate = (tk == turn_steps) ? 0.0 : (sgn * om);
+                backoff_with_turn.points.push_back(rp);
+              }
+            }
+            ReferenceTrajectory tail_cand = tail_traj;
+            tail_cand.header.stamp = now();
+            planYaw(
+              tail_cand, *map_snapshot, anchor_yaw, tail_goal_yaw, tail_is_final,
+              exploration_lidar_fov);
+            ReferenceTrajectory combined = spliceReferenceTrajectories(
+              backoff_with_turn, tail_cand, backoff_with_turn.totalTime());
+            if (!combined.valid()) {
+              continue;
+            }
+            annotateClearance(combined, *map_snapshot);
+            const FootprintSafetyResult combined_safety =
+              safety_checker_.check(combined, planning_grid, clearance_esdf.get());
+            EscapePrefixDecision combined_escape;
+            bool combined_improves_escape = false;
+            if (!combined_safety.safe && backoff_escape_ok) {
+              combined_escape = evaluateEscapePrefix(
+                combined.points, combined_safety.collisions, escape_prefix_params_);
+              if (combined_escape.allowed && escapePrefixContactAdmitted(
+                  combined, combined_escape, footprint_params_, planning_grid,
+                  escape_prefix_params_))
+              {
+                combined_improves_escape = !escape_decision.allowed ||
+                  combined_escape.prefix_yaw_sweep_rad + 0.05 <
+                    escape_decision.prefix_yaw_sweep_rad;
+              }
+            }
+            if (!combined_safety.safe && !combined_improves_escape) {
+              continue;
+            }
+            RCLCPP_WARN_THROTTLE(
+              get_logger(), *get_clock(), log_throttle_ms_,
+              "【局部倒退脱困成功】anchor=(%.3f,%.3f) dist=%.2f m clearance=%.3f->%.3f anchor_yaw=%.2f safe=%d yaw_sweep=%.3f points=%zu。",
+              ax, ay, dist, start_d, ad, anchor_yaw, combined_safety.safe ? 1 : 0,
+              combined_escape.prefix_yaw_sweep_rad, combined.points.size());
+            reference = std::move(combined);
+            safety = combined_safety;
+            escape_decision = combined_escape;
+            if (tail_spliced) {
+              has_spliced_tail = true;
+              active_goal_yaw = tail_goal_yaw;
+              active_is_final_goal = false;
+            }
+            selected_trace = std::move(tail_trace);
+            escaped = true;
+            break;
           }
-          RCLCPP_WARN_THROTTLE(
-            get_logger(), *get_clock(), log_throttle_ms_,
-            "【局部倒退脱困成功】anchor=(%.3f,%.3f) dist=%.2f m clearance=%.3f->%.3f points=%zu。",
-            ax, ay, dist, start_d, ad, combined.points.size());
-          reference = std::move(combined);
-          safety = combined_safety;
-          if (tail_spliced) {
-            has_spliced_tail = true;
-            active_goal_yaw = tail_goal_yaw;
-            active_is_final_goal = false;
+          if (escaped) {
+            break;
           }
-          selected_trace = std::move(tail_trace);
-          escaped = true;
-          break;
         }
       }
     }
@@ -717,6 +798,7 @@ void MincoPlannerNode::finalizeAndCommitReference(
     }
   }
   const bool escape_commit = !safety.safe && !publish_unsafe_trajectory_ &&
+    !keep_active_reference && !search_result.scan_turn &&
     escape_prefix_params_.enabled && escape_decision.allowed;
   if (robot_in_or_arming_tunnel || search_result.scan_turn ||
     exploration_lidar_fov.has_value() || escape_commit)
@@ -729,12 +811,13 @@ void MincoPlannerNode::finalizeAndCommitReference(
     if (const auto * bsq = map_snapshot->blocked_squared_cells.get();
       bsq && bsq->size() == planning_grid.data.size() && planning_grid.info.resolution > 0.0)
     {
+      // Use yaw-invariant center-to-blocked distance minus inscribed half-width so spin_min_clearance
+      // does not double-count the 45-deg rectangular corner diagonal against annotateClearance.
       const double hw = 0.5 * std::min(footprint_length_, footprint_width_) + footprint_safety_margin_;
       for (auto & pt : spun.points) {
         int ix = 0, iy = 0; std::int8_t cell = -1;
         if (sampleOccupancyGridCell(planning_grid, pt.x, pt.y, cell, &ix, &iy)) {
-          const double kc = std::sqrt((*bsq)[static_cast<std::size_t>(iy) * planning_grid.info.width + ix]) * planning_grid.info.resolution - hw;
-          pt.clearance = std::isfinite(pt.clearance) ? std::min(pt.clearance, kc) : kc;
+          pt.clearance = std::sqrt((*bsq)[static_cast<std::size_t>(iy) * planning_grid.info.width + ix]) * planning_grid.info.resolution - hw;
         }
       }
     }

@@ -145,13 +145,22 @@ inline EscapePrefixDecision evaluateEscapePrefix(
 
   std::size_t first_index = collisions.front().trajectory_index;
   std::size_t last_index = collisions.front().trajectory_index;
+  bool pose0_in_collision = false;
   for (const CollisionSample & collision : collisions) {
     // 越界下标说明冲突集与轨迹不同源，属于调用方错误，宁可拒绝。
     if (collision.trajectory_index >= points.size()) {
       return decision;
     }
+    if (!collision.swept && collision.trajectory_index == 0U) {
+      pose0_in_collision = true;
+    }
     first_index = std::min(first_index, collision.trajectory_index);
     last_index = std::max(last_index, collision.trajectory_index);
+  }
+  // 只有车体当前位姿（index 0）确实处于离散碰撞中才属于“贴障脱困”；若 index 0 本身无冲突而后续
+  // 位姿/扫掠撞墙，说明是规划轨迹驶入或旋入障碍，绝不能伪装成脱困放行。
+  if (!pose0_in_collision) {
+    return decision;
   }
 
   // swept 冲突记录在线段起点下标上，所以"越过 last_index"要多推一格才能保证 prefix_end

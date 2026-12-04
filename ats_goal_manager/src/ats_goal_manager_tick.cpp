@@ -161,12 +161,22 @@ void AtsGoalManagerNode::onTick() {
           active_goal_->requested_position_tolerance : goal_position_tolerance_;
         const bool on_partial_subgoal =
           active_execution_command_ && active_execution_command_->is_partial_subgoal;
-        // 开阔终目标保持小陀螺自旋（参考末端 |yaw_rate| > 0.25 rad/s）时，按 XY 与线速度收敛判定到达，
-        // 到达后无缝交接给 MODE_IDLE_SPIN；窄区/隧道/靠墙/探索子目标仍严格收敛目标 yaw 与角速度。
-        const bool open_spinning_terminal = active_execution_command_ &&
+        // 开阔终目标保持小陀螺自旋（参考末端 |yaw_rate| > 0.25 rad/s）或已满足 360° 静态小陀螺安全净空时，
+        // 按 XY 与线速度收敛判定到达并无缝交接给 MODE_IDLE_SPIN（避免先慢速对角再立即起旋）；
+        // 窄区/隧道/靠墙/探索子目标或禁用小陀螺时仍严格收敛目标 yaw 与角速度。
+        bool open_spinning_terminal = active_execution_command_ &&
           !on_partial_subgoal &&
           !active_execution_command_->reference_yaw_rate.empty() &&
           std::abs(active_execution_command_->reference_yaw_rate.back()) > 0.25;
+        if (!open_spinning_terminal && !on_partial_subgoal && idle_spin_enabled_ &&
+            std::isfinite(idle_spin_rate_) && std::abs(idle_spin_rate_) > 1e-3 &&
+            distance <= position_tolerance && planning_snapshot_ &&
+            planning_snapshot_->header.frame_id == current_planning_pose_.header.frame_id) {
+          const auto rot_safety = checkPlanningSnapshotRotatingFootprint(
+            *planning_snapshot_, current_planning_pose_.pose,
+            planning_snapshot_safety_params_, idle_spin_min_clearance_);
+          open_spinning_terminal = rot_safety.footprint_safe;
+        }
         // 局部推进子目标只作为单次 NavigateToPose 内的滚动跳板；未规划到真实终点前绝不判 SUCCEEDED。
         const bool pose_converged = !on_partial_subgoal &&
           distance <= position_tolerance &&

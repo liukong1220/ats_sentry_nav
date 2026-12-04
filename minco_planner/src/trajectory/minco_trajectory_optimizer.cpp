@@ -87,6 +87,10 @@ ReferenceTrajectory MincoTrajectoryOptimizer::optimizeOnce(
     point.x = waypoints.front().x();
     point.y = waypoints.front().y();
     trajectory.points.push_back(point);
+    if (raw_path.poses.size() >= 2U) {
+      point.t = 0.05;
+      trajectory.points.push_back(point);
+    }
     finishTrace("");
     return trajectory;
   }
