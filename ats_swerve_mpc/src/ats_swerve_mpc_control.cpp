@@ -3,6 +3,7 @@
 namespace ats_swerve_mpc {
 
 void AtsSwerveMpcNode::onControlTimer() {
+  applyPendingDynamicConfig();
   const auto cycle_start = std::chrono::steady_clock::now();
   const std::optional<std::chrono::steady_clock::time_point> previous_cycle_start =
       previous_control_cycle_start_;
@@ -94,13 +95,65 @@ void AtsSwerveMpcNode::onControlTimer() {
       preview_first_step_dt = std::clamp(elapsed_s, 1e-3, max_step_dt);
     }
   }
-  // 3. 获取目标、投影、参考序列
+  // 3. 区分静态小陀螺（MODE_IDLE_SPIN）与轨迹跟踪（MODE_EXECUTE）
+  bool in_idle_spin = false;
+  double idle_spin_target_wz = 0.0;
+  bool prioritize_linear_velocity = false;
+  {
+    std::lock_guard<std::mutex> lock(trajectory_mutex_);
+    if (active_execution_command_) {
+      in_idle_spin = active_execution_command_->mode ==
+          ats_navigation_interfaces::msg::ExecutionCommand::MODE_IDLE_SPIN;
+      idle_spin_target_wz = active_execution_command_->idle_spin_rate;
+      prioritize_linear_velocity = active_execution_command_->yaw_authority ==
+          ats_navigation_interfaces::msg::ExecutionCommand::YAW_AUTHORITY_SPIN;
+    }
+  }
+  if (in_idle_spin) {
+    double idle_step_dt = nominal_control_period;
+    const bool first_idle_cycle = use_ros_clock
+        ? !last_control_update_stamp_.has_value()
+        : !last_control_update_steady_.has_value();
+    if (use_ros_clock) {
+      if (last_control_update_stamp_) {
+        const auto elapsed_ns = (update_stamp - *last_control_update_stamp_).nanoseconds();
+        if (elapsed_ns < 0) {
+          engageFailStop();
+          return;
+        }
+        const auto period_ns = static_cast<std::int64_t>(
+            std::llround(1e9 * nominal_control_period));
+        if (elapsed_ns < period_ns) {
+          publishCommand(last_control_);
+          return;
+        }
+        idle_step_dt = std::clamp(
+            static_cast<double>(elapsed_ns) * 1e-9, 1e-3, max_step_dt);
+      }
+      last_control_update_stamp_ = update_stamp;
+    } else {
+      if (last_control_update_steady_) {
+        const double elapsed_s = std::chrono::duration<double>(
+            cycle_start - *last_control_update_steady_).count();
+        if (std::isfinite(elapsed_s) && elapsed_s > 0.0) {
+          idle_step_dt = std::clamp(elapsed_s, 1e-3, max_step_dt);
+        }
+      }
+      last_control_update_steady_ = cycle_start;
+    }
+    runIdleSpinControlCycle(current, measured_velocity, idle_step_dt,
+                            cycle_start, idle_spin_target_wz, std::nullopt,
+                            first_idle_cycle);
+    return;
+  }
+  // 获取目标、投影、参考序列
   State goal = State::Zero();
   TrajectoryProjection projection;
   std::vector<Se2Reference> references;
   bool trajectory_expired = false;
   double rotation_delay = 0.0;
   double reference_terminal_speed = 0.0;
+  double reference_terminal_yaw_rate = 0.0;
   double remaining_translation = 0.0;
   // 参考提取（含 trajectory_mutex_ 等待、投影和 horizon 构造）单独计时，
   // 使其不再隐含在 state_trajectory_snapshot 内无法归因。
@@ -122,6 +175,7 @@ void AtsSwerveMpcNode::onControlTimer() {
     rotation_delay = trajectory_tracker_.commandLatencyCompensation();
     reference_terminal_speed =
         trajectory_tracker_.terminalSpeed(terminal_speed_window_sec_);
+    reference_terminal_yaw_rate = trajectory_tracker_.terminalYawRate();
     projection = trajectory_tracker_.project(current, last_control_(2));
     remaining_translation = trajectory_tracker_.remainingTranslation(projection);
     references = trajectory_tracker_.buildHorizon(
@@ -132,6 +186,10 @@ void AtsSwerveMpcNode::onControlTimer() {
   }
   reference_extraction_ms = elapsedMilliseconds(reference_extraction_start,
                                                 std::chrono::steady_clock::now());
+  if (!prioritize_linear_velocity && !references.empty() &&
+      std::abs(references.front().control(2)) > 0.5) {
+    prioritize_linear_velocity = true;
+  }
   // 4. 判断是否达到目标或轨迹过期
   const double goal_position_error =
       (goal.head<2>() - current.head<2>()).norm();
@@ -190,10 +248,19 @@ void AtsSwerveMpcNode::onControlTimer() {
     }
     last_control_update_steady_ = cycle_start;
   }
-  if (terminal_approach_distance <= goal_position_tolerance_ &&
-      goal_yaw_error <= goal_yaw_tolerance_) {
-    publishTerminalDecelerationCommand(actual_step_dt);
-    return;
+  const bool open_spinning_terminal = std::abs(reference_terminal_yaw_rate) > 0.25;
+  if (terminal_approach_distance <= goal_position_tolerance_) {
+    if (open_spinning_terminal) {
+      // 开阔终目标到达容差圆后直接转入锚点保持 + 360° 安全自旋，无缝衔接 MODE_IDLE_SPIN。
+      runIdleSpinControlCycle(current, measured_velocity, actual_step_dt,
+                              cycle_start, reference_terminal_yaw_rate,
+                              goal.head<2>(), first_active_cycle);
+      return;
+    }
+    if (goal_yaw_error <= goal_yaw_tolerance_) {
+      publishTerminalDecelerationCommand(actual_step_dt);
+      return;
+    }
   }
   // 5. 检查参考序列长度
   if (references.size() <
@@ -237,8 +304,10 @@ void AtsSwerveMpcNode::onControlTimer() {
   // motion instead of snapping sideways from (0, 0, 0).
   if (first_active_cycle && last_control_.isZero(1e-6) &&
       measured_velocity.allFinite() &&
-      measured_velocity.head<2>().norm() > 0.05) {
-    last_control_ = controller_->clampBodyAndWheelLimits(measured_velocity);
+      (measured_velocity.head<2>().norm() > 0.05 ||
+       std::abs(measured_velocity(2)) > 0.1)) {
+    last_control_ = controller_->clampBodyAndWheelLimits(
+        measured_velocity, prioritize_linear_velocity);
   }
   snapshot.references = references;
   snapshot.last_control_before_solve = last_control_;
@@ -307,7 +376,7 @@ void AtsSwerveMpcNode::onControlTimer() {
   const auto active_solve_start = std::chrono::steady_clock::now();
   const bool qp_ok = solveSqpRti(
       snapshot, active_map_snapshot.get(), snapshot_from_odom, telemetry,
-      result, rollout_safety);
+      result, rollout_safety, prioritize_linear_velocity);
   recordTiming(telemetry, ControlCycleTimingStage::kActiveSolve,
                elapsedMilliseconds(active_solve_start,
                                    std::chrono::steady_clock::now()));
@@ -390,7 +459,8 @@ void AtsSwerveMpcNode::onControlTimer() {
       reference_terminal_speed <= terminal_stop_speed_threshold_) {
     last_control_ = limitTerminalApproachSpeed(
         last_control_, terminal_approach_distance, terminal_approach_time_constant_);
-    if (terminal_approach_distance <= goal_position_tolerance_) {
+    if (!open_spinning_terminal &&
+        terminal_approach_distance <= goal_position_tolerance_) {
       // Once translation has reached the endpoint, the physical chassis still
       // needs braking distance for its stationary yaw tail. Waiting until the
       // yaw tolerance is reached can overshoot a footprint-checked terminal
@@ -628,6 +698,7 @@ void AtsSwerveMpcNode::dumpControlTelemetry(
  */
 void AtsSwerveMpcNode::publishZeroCommandForFailure(const char *reason_zh) {
   last_control_.setZero();
+  idle_spin_anchor_xy_.reset();
   last_control_update_stamp_.reset();
   last_control_update_steady_.reset();
   qp_warm_start_valid_ = false;
@@ -821,6 +892,7 @@ void AtsSwerveMpcNode::engageFailStop(
     command_delay_history_.clear();
   }
   last_control_.setZero();
+  idle_spin_anchor_xy_.reset();
   last_control_update_stamp_.reset();
   last_control_update_steady_.reset();
   publishCommand(last_control_);

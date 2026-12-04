@@ -195,11 +195,13 @@ public:
     std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
   {
     const bool execute = mode == 1;
+    const bool idle_spin = mode == 2;
+    const bool active_motion = execute || idle_spin;
     const auto min_allowed_age =
       -std::chrono::duration_cast<std::chrono::nanoseconds>(
         config_.execution_command_future_tolerance);
     if (
-      mode > 1 || manager_incarnation == 0 || sequence == 0 || age < min_allowed_age ||
+      mode > 2 || manager_incarnation == 0 || sequence == 0 || age < min_allowed_age ||
       age > config_.execution_command_timeout)
     {
       return rejectExecutionCommand();
@@ -212,9 +214,9 @@ public:
     } else if (manager_incarnation < active_manager_incarnation_) {
       return rejectExecutionCommand();
     } else if (manager_incarnation > active_manager_incarnation_) {
-      // A restarted manager's sequence starts from one. Its EXECUTE must not
+      // A restarted manager's sequence starts from one. Its EXECUTE or IDLE_SPIN must not
       // reactivate an old lease before the restart STOP has invalidated it.
-      if (execute) {
+      if (active_motion) {
         return rejectExecutionCommand();
       }
       clearExecutionLease();
@@ -244,24 +246,29 @@ public:
       // Consume the accepted command identity before checking map authorization.
       return rejectExecutionCommand();
     }
-    if (!execute) {
+    if (idle_spin && (!mapReady(now) || localization_epoch == 0)) {
+      return rejectExecutionCommand();
+    }
+    if (!active_motion) {
       clearExecutionLease();
       invalidateAuto();
       dual_map_execute_latched_ = false;
+      idle_spin_latched_ = false;
     } else if (!emergency_stop_ && link_up_) {
       auto_authorized_ = true;
       has_execution_lease_ = true;
       execution_lease_stamp_ = now - effective_age;
       dual_map_execute_latched_ = false;
+      idle_spin_latched_ = false;
       supersede_deadline_.reset();
     } else {
-      // DualMap passed but estop/link blocked authorization. GM publishes
-      // estop=false then MODE_EXECUTE in one critical section; DDS can deliver
-      // EXECUTE first (recovery182: accepted=1 auto_authorized=0). Latch so
-      // estop clear can authorize without a second command.
+      // DualMap / idle-spin gate passed but estop/link blocked authorization. GM publishes
+      // estop=false then EXECUTE/IDLE_SPIN in one critical section; DDS can deliver
+      // the command first. Latch so estop clear can authorize without a second command.
       auto_authorized_ = false;
       has_execution_lease_ = false;
-      dual_map_execute_latched_ = true;
+      dual_map_execute_latched_ = execute;
+      idle_spin_latched_ = idle_spin;
       latched_execute_epoch_ = localization_epoch;
       latched_execute_generation_ = map_generation;
       latched_execute_stamp_ = now - effective_age;
@@ -277,6 +284,7 @@ public:
     if (active) {
       clearExecutionLease();
       dual_map_execute_latched_ = false;
+      idle_spin_latched_ = false;
       invalidateSources();
       return;
     }
@@ -288,6 +296,7 @@ public:
     link_up_ = false;
     clearExecutionLease();
     dual_map_execute_latched_ = false;
+    idle_spin_latched_ = false;
     invalidateSources();
   }
 
@@ -300,6 +309,7 @@ public:
       clearExecutionLease();
       invalidateSources();
       dual_map_execute_latched_ = false;
+      idle_spin_latched_ = false;
     }
     has_link_heartbeat_ = true;
     last_link_stamp_ = now;
@@ -476,28 +486,35 @@ private:
 
   void maybeAuthorizeLatchedExecute(std::chrono::steady_clock::time_point now)
   {
-    if (!dual_map_execute_latched_ || emergency_stop_ || !link_up_) {
+    if ((!dual_map_execute_latched_ && !idle_spin_latched_) || emergency_stop_ || !link_up_) {
       return;
     }
     expireMapReady(now);
-    if (!mapReady(now) || !planner_generation_usable_ ||
-      latched_execute_epoch_ == 0 || latched_execute_generation_ == 0 ||
-      latched_execute_epoch_ != planner_epoch_ ||
-      latched_execute_generation_ != planner_generation_)
-    {
-      dual_map_execute_latched_ = false;
+    if (dual_map_execute_latched_) {
+      if (!mapReady(now) || !planner_generation_usable_ ||
+        latched_execute_epoch_ == 0 || latched_execute_generation_ == 0 ||
+        latched_execute_epoch_ != planner_epoch_ ||
+        latched_execute_generation_ != planner_generation_)
+      {
+        dual_map_execute_latched_ = false;
+        return;
+      }
+    } else if (!mapReady(now) || latched_execute_epoch_ == 0) {
+      idle_spin_latched_ = false;
       return;
     }
     const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
       now - latched_execute_stamp_);
     if (age.count() < 0 || age > config_.execution_command_timeout) {
       dual_map_execute_latched_ = false;
+      idle_spin_latched_ = false;
       return;
     }
     auto_authorized_ = true;
     has_execution_lease_ = true;
     execution_lease_stamp_ = latched_execute_stamp_;
     dual_map_execute_latched_ = false;
+    idle_spin_latched_ = false;
   }
 
 
@@ -532,6 +549,7 @@ private:
   bool has_execution_lease_ = false;
   std::chrono::steady_clock::time_point execution_lease_stamp_{};
   bool dual_map_execute_latched_ = false;
+  bool idle_spin_latched_ = false;
   uint64_t latched_execute_epoch_ = 0;
   uint64_t latched_execute_generation_ = 0;
   std::chrono::steady_clock::time_point latched_execute_stamp_{};

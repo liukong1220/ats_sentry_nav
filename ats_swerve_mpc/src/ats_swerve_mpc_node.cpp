@@ -32,6 +32,9 @@ AtsSwerveMpcNode::AtsSwerveMpcNode(const rclcpp::NodeOptions &options)
   footprint_safety_margin_ = std::max(
       0.0, declare_parameter<double>("footprint_safety_margin",
                                      footprint_safety_margin_));
+  idle_spin_min_clearance_ = std::max(
+      0.0, declare_parameter<double>("idle_spin_min_clearance",
+                                     idle_spin_min_clearance_));
   qp_esdf_config_.enabled =
       declare_parameter<bool>("qp_esdf_corridor_enabled", true);
   qp_esdf_config_.corridor_clearance_m = std::max(
@@ -280,6 +283,8 @@ AtsSwerveMpcNode::AtsSwerveMpcNode(const rclcpp::NodeOptions &options)
   control_timer_ = create_wall_timer(
       std::chrono::duration<double>(1.0 / std::max(1.0, control_rate_hz_)),
       std::bind(&AtsSwerveMpcNode::onControlTimer, this));
+  param_callback_handle_ = add_on_set_parameters_callback(
+      std::bind(&AtsSwerveMpcNode::onSetParameters, this, std::placeholders::_1));
   publishCommand(Control::Zero());
   RCLCPP_INFO(get_logger(),
               "【启动就绪】四舵轮 MPC 已启动：里程计='%s' 参考轨迹='%s' "
@@ -345,18 +350,35 @@ Se2MpcConfig AtsSwerveMpcNode::loadConfig() {
       std::max(1e-6, declare_parameter<double>("drive_gear_ratio", 13.3));
   const double steer_gear_ratio =
       std::max(1e-6, declare_parameter<double>("steer_gear_ratio", 1.0));
-  const double motor_max_rpm =
-      std::max(0.0, declare_parameter<double>("motor_max_rpm", 9006.0));
-  const double steer_max_rpm =
-      std::max(0.0, declare_parameter<double>("steer_max_rpm", 132.0));
+  constexpr double kRpmToRadiansPerSecond = 2.0 * 3.14159265358979323846 / 60.0;
+  // 统一国际单位 [rad/s]：优先读取 motor_max_angular_velocity / steer_max_angular_velocity，
+  // 若仅传入旧版 *_rpm 参数则自动换算兼容。
+  const double motor_max_ang_vel_param =
+      declare_parameter<double>("motor_max_angular_velocity", -1.0);
+  const double steer_max_ang_vel_param =
+      declare_parameter<double>("steer_max_angular_velocity", -1.0);
+  const double motor_max_rpm_legacy =
+      declare_parameter<double>("motor_max_rpm", -1.0);
+  const double steer_max_rpm_legacy =
+      declare_parameter<double>("steer_max_rpm", -1.0);
+  const double motor_max_angular_velocity =
+      motor_max_ang_vel_param >= 0.0
+          ? motor_max_ang_vel_param
+          : (motor_max_rpm_legacy >= 0.0
+                 ? motor_max_rpm_legacy * kRpmToRadiansPerSecond
+                 : 943.106);
+  const double steer_max_angular_velocity =
+      steer_max_ang_vel_param >= 0.0
+          ? steer_max_ang_vel_param
+          : (steer_max_rpm_legacy >= 0.0
+                 ? steer_max_rpm_legacy * kRpmToRadiansPerSecond
+                 : (isOmniXChassis(config) ? 0.0 : 13.823));
   const double actuator_redundancy =
       std::max(1.0, declare_parameter<double>("actuator_redundancy", 1.0));
-  constexpr double kRpmToRadiansPerSecond = 2.0 * 3.14159265358979323846 / 60.0;
   const double raw_wheel_speed =
-      wheel_radius * motor_max_rpm * kRpmToRadiansPerSecond / drive_gear_ratio;
+      wheel_radius * motor_max_angular_velocity / drive_gear_ratio;
   const double conservative_wheel_speed = raw_wheel_speed / actuator_redundancy;
-  const double raw_steer_rate =
-      steer_max_rpm * kRpmToRadiansPerSecond / steer_gear_ratio;
+  const double raw_steer_rate = steer_max_angular_velocity / steer_gear_ratio;
   const double conservative_steer_rate = raw_steer_rate / actuator_redundancy;
   config.max_wheel_speed = declare_parameter<double>(
       "max_wheel_speed", conservative_wheel_speed);
@@ -366,15 +388,15 @@ Se2MpcConfig AtsSwerveMpcNode::loadConfig() {
       declare_parameter<double>("max_steer_rate", conservative_steer_rate);
   RCLCPP_INFO(
       get_logger(),
-      "【动力学参数】底盘构型=%s，驱动轮：轮径 %.4f m、电机上限 %.0f rpm、减速比 %.2f → "
+      "【动力学参数】底盘构型=%s，驱动轮：轮径 %.4f m、电机上限 %.3f rad/s、减速比 %.2f → "
       "理论轮速 %.3f m/s，按冗余系数 %.2f 降额 %.3f m/s，最终生效 %.3f m/s；"
-      "转向：电机上限 %.0f rpm、减速比 %.2f → 理论 %.3f rad/s，"
+      "转向：电机上限 %.3f rad/s、减速比 %.2f → 理论 %.3f rad/s，"
       "降额 %.3f rad/s，最终生效 %.3f rad/s。",
       isOmniXChassis(config) ? "omni_x" : "swerve",
-      wheel_radius, motor_max_rpm, drive_gear_ratio, raw_wheel_speed,
+      wheel_radius, motor_max_angular_velocity, drive_gear_ratio, raw_wheel_speed,
       actuator_redundancy, conservative_wheel_speed, config.max_wheel_speed,
-      steer_max_rpm, steer_gear_ratio, raw_steer_rate, conservative_steer_rate,
-      config.max_steer_rate);
+      steer_max_angular_velocity, steer_gear_ratio, raw_steer_rate,
+      conservative_steer_rate, config.max_steer_rate);
   config.clamp_bisection_iterations = static_cast<int>(std::max<int64_t>(
       1, declare_parameter<int>("clamp_bisection_iterations",
                                 config.clamp_bisection_iterations)));
@@ -518,5 +540,158 @@ bool AtsSwerveMpcNode::odometryUsable(State &current, Control *measured_velocity
  * @details 一旦启用 ExecutionCommand，该回调只记录警告且不修改 tracker，防止独立 DDS
  *          topic 绕开原子执行授权；legacy 模式下才委托 installPath。
  */
+
+rcl_interfaces::msg::SetParametersResult AtsSwerveMpcNode::onSetParameters(
+    const std::vector<rclcpp::Parameter> &parameters) {
+  rcl_interfaces::msg::SetParametersResult result;
+  result.successful = true;
+  Se2MpcConfig next;
+  double next_idle_clearance = 0.0;
+  {
+    std::lock_guard<std::mutex> lock(trajectory_mutex_);
+    next = pending_dynamic_config_.value_or(controller_->config());
+    next_idle_clearance = idle_spin_min_clearance_;
+  }
+  const auto readDouble = [&](const rclcpp::Parameter &p, double &out,
+                              bool positive) {
+    if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE &&
+        p.get_type() != rclcpp::ParameterType::PARAMETER_INTEGER) {
+      result.successful = false;
+      result.reason = p.get_name() + " must be numeric (SI)";
+      return false;
+    }
+    const double v = p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER
+                         ? static_cast<double>(p.as_int())
+                         : p.as_double();
+    if (!std::isfinite(v) || (positive ? v <= 0.0 : v < 0.0)) {
+      result.successful = false;
+      result.reason = p.get_name() +
+                      (positive ? " must be > 0 (SI)" : " must be >= 0 (SI)");
+      return false;
+    }
+    out = v;
+    return true;
+  };
+  bool touched = false;
+  for (const auto &p : parameters) {
+    const auto &n = p.get_name();
+    if (n == "max_vx") { if (!readDouble(p, next.max_vx, true)) return result; touched = true; }
+    else if (n == "max_vy") { if (!readDouble(p, next.max_vy, true)) return result; touched = true; }
+    else if (n == "max_wz") { if (!readDouble(p, next.max_wz, true)) return result; touched = true; }
+    else if (n == "max_ax") { if (!readDouble(p, next.max_ax, true)) return result; touched = true; }
+    else if (n == "max_ay") { if (!readDouble(p, next.max_ay, true)) return result; touched = true; }
+    else if (n == "max_awz") { if (!readDouble(p, next.max_awz, true)) return result; touched = true; }
+    else if (n == "max_wheel_speed") { if (!readDouble(p, next.max_wheel_speed, true)) return result; touched = true; }
+    else if (n == "max_wheel_acceleration") { if (!readDouble(p, next.max_wheel_acceleration, true)) return result; touched = true; }
+    else if (n == "max_steer_rate") { if (!readDouble(p, next.max_steer_rate, false)) return result; touched = true; }
+    else if (n == "idle_spin_min_clearance") { if (!readDouble(p, next_idle_clearance, false)) return result; touched = true; }
+  }
+  if (touched) {
+    std::lock_guard<std::mutex> lock(trajectory_mutex_);
+    pending_dynamic_config_ = next;
+    idle_spin_min_clearance_ = next_idle_clearance;
+  }
+  return result;
+}
+
+void AtsSwerveMpcNode::applyPendingDynamicConfig() {
+  std::optional<Se2MpcConfig> next;
+  {
+    std::lock_guard<std::mutex> lock(trajectory_mutex_);
+    if (!pending_dynamic_config_) {
+      return;
+    }
+    next = pending_dynamic_config_;
+    pending_dynamic_config_.reset();
+  }
+  controller_->updateKinematicLimits(
+      next->max_vx, next->max_vy, next->max_wz, next->max_ax, next->max_ay,
+      next->max_awz, next->max_wheel_speed, next->max_wheel_acceleration,
+      next->max_steer_rate);
+}
+
+void AtsSwerveMpcNode::runIdleSpinControlCycle(
+    const State &current, const Control &measured_velocity,
+    double actual_step_dt, std::chrono::steady_clock::time_point cycle_start,
+    double target_wz, const std::optional<Eigen::Vector2d> &explicit_anchor,
+    bool first_active_cycle) {
+  std::shared_ptr<const ats_navigation_interfaces::msg::PlanningMapSnapshot>
+      active_map_snapshot;
+  Eigen::Vector3d snapshot_from_odom = Eigen::Vector3d::Zero();
+  bool snapshot_ok = false;
+  double min_clearance = 0.08;
+  {
+    std::lock_guard<std::mutex> lock(trajectory_mutex_);
+    snapshot_ok = planningSnapshotUsableLocked(cycle_start, &active_map_snapshot,
+                                               &snapshot_from_odom);
+    min_clearance = idle_spin_min_clearance_;
+  }
+  if (!snapshot_ok || !active_map_snapshot) {
+    publishZeroCommandForFailure("静态小陀螺缺少有效规划地图快照");
+    return;
+  }
+  const double ct = std::cos(snapshot_from_odom(2));
+  const double st = std::sin(snapshot_from_odom(2));
+  const double snap_x = ct * current(0) - st * current(1) + snapshot_from_odom(0);
+  const double snap_y = st * current(0) + ct * current(1) + snapshot_from_odom(1);
+  const double active_clearance = idle_spin_anchor_xy_.has_value()
+      ? std::max(0.0, min_clearance - 0.015)
+      : min_clearance;
+  if (!checkSnapshotRotatingFootprintSafe(
+          *active_map_snapshot, snap_x, snap_y, footprint_length_,
+          footprint_width_, footprint_safety_margin_, active_clearance)) {
+    publishZeroCommandForFailure("静态小陀螺 360° 足迹净空不足");
+    return;
+  }
+  if (explicit_anchor) {
+    idle_spin_anchor_xy_ = *explicit_anchor;
+  } else if (!idle_spin_anchor_xy_) {
+    idle_spin_anchor_xy_ = current.head<2>();
+  }
+  const Eigen::Vector2d pos_err = *idle_spin_anchor_xy_ - current.head<2>();
+  const double err_norm = pos_err.norm();
+  if (err_norm > 0.35) {
+    publishZeroCommandForFailure("静态小陀螺偏离锚点过远");
+    return;
+  }
+  if (first_active_cycle && last_control_.isZero(1e-6) &&
+      measured_velocity.allFinite() &&
+      (measured_velocity.head<2>().norm() > 0.05 ||
+       std::abs(measured_velocity(2)) > 0.1)) {
+    last_control_ = controller_->clampBodyAndWheelLimits(measured_velocity);
+  }
+  const Se2MpcConfig &cfg = controller_->config();
+  const double wz_target = std::clamp(target_wz, -cfg.max_wz, cfg.max_wz);
+  Eigen::Vector2d v_world = Eigen::Vector2d::Zero();
+  if (err_norm > 0.005) {
+    constexpr double kAnchorKp = 1.5;
+    constexpr double kMaxAnchorSpeedMps = 0.30;
+    const double speed = std::min(kMaxAnchorSpeedMps, kAnchorKp * err_norm);
+    v_world = pos_err * (speed / err_norm);
+  }
+  // 使用步中点偏航 + 1/sinc 逆 ZOH 将世界系锚点纠偏速度投影到自旋车体系，消除相位螺旋漂移。
+  const double half_theta = 0.5 * wz_target * actual_step_dt;
+  const double mid_yaw = normalizeAngle(current(2) + half_theta);
+  double sinc_half = 1.0;
+  if (std::abs(half_theta) < 1e-4) {
+    const double a2 = half_theta * half_theta;
+    sinc_half = 1.0 - a2 / 6.0 + (a2 * a2) / 120.0;
+  } else {
+    sinc_half = std::sin(half_theta) / half_theta;
+  }
+  const double inv_sinc = 1.0 / std::max(0.5, sinc_half);
+  const double cm = std::cos(mid_yaw);
+  const double sm = std::sin(mid_yaw);
+  Control desired;
+  desired(0) = inv_sinc * (cm * v_world.x() + sm * v_world.y());
+  desired(1) = inv_sinc * (-sm * v_world.x() + cm * v_world.y());
+  desired(2) = wz_target;
+  last_control_ = controller_->clampStepIncrement(
+      desired, last_control_, actual_step_dt,
+      nullptr, nullptr, nullptr, true);
+  controller_->reset();
+  qp_warm_start_valid_ = false;
+  publishCommand(last_control_);
+}
 
 } // namespace ats_swerve_mpc

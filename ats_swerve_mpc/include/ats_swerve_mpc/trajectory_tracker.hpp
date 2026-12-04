@@ -110,6 +110,23 @@ public:
     const double dt = last.time - begin;
     return dt > 1e-6 ? (last.state.head<2>() - position).norm() / dt : 0.0;
   }
+  /** @brief 返回参考轨迹末端偏航角速度 [rad/s]；开阔自旋终目标时绝对值 > 0.25 rad/s。 */
+  double terminalYawRate() const
+  {
+    if (trajectory_.size() < 2) {
+      return 0.0;
+    }
+    const auto & last = trajectory_.back();
+    if (config_.use_derivative_feedforward && last.has_derivatives) {
+      return last.yaw_rate;
+    }
+    const auto & prev = trajectory_[trajectory_.size() - 2];
+    const double dt = last.time - prev.time;
+    if (dt <= 1e-6) {
+      return 0.0;
+    }
+    return normalizeAngle(last.state(2) - prev.state(2)) / dt;
+  }
   /** @brief 返回横向偏差降速允许的下限，供 deadline 保守放大。 */
   double minimumProgressScale() const { return config_.min_progress_scale; }
   /** @brief 返回预测域起点补偿的命令延迟 t_d（秒，已夹到非负），供旋转相位补偿共用。 */

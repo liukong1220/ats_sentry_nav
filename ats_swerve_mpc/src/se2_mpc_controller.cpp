@@ -91,6 +91,21 @@ void Se2MpcController::setConfig(const Se2MpcConfig &config) {
   reset();
 }
 
+void Se2MpcController::updateKinematicLimits(
+    double max_vx, double max_vy, double max_wz, double max_ax, double max_ay,
+    double max_awz, double max_wheel_speed, double max_wheel_acceleration,
+    double max_steer_rate) {
+  config_.max_vx = max_vx;
+  config_.max_vy = max_vy;
+  config_.max_wz = max_wz;
+  config_.max_ax = max_ax;
+  config_.max_ay = max_ay;
+  config_.max_awz = max_awz;
+  config_.max_wheel_speed = max_wheel_speed;
+  config_.max_wheel_acceleration = max_wheel_acceleration;
+  config_.max_steer_rate = max_steer_rate;
+}
+
 /** @brief 清空上次求解序列，防止急停、重定位或新轨迹复用过期控制。 */
 void Se2MpcController::reset() {
   warm_controls_.clear();
@@ -166,10 +181,10 @@ std::vector<State> Se2MpcController::rolloutTrajectory(
 Control Se2MpcController::clampStepIncrement(
     const Control &target, const Control &previous, double step_dt,
     bool *body_saturated, bool *wheel_saturated,
-    bool *increment_limited) const {
+    bool *increment_limited, bool prioritize_linear) const {
   SaturationReport report;
-  const Control clamped =
-      clampIncrement(target, previous, step_dt, &report, increment_limited);
+  const Control clamped = clampIncrement(
+      target, previous, step_dt, &report, increment_limited, prioritize_linear);
   if (body_saturated != nullptr) {
     *body_saturated = report.body;
   }
@@ -183,33 +198,32 @@ std::vector<Control> Se2MpcController::buildNominalControls(
     const std::vector<Se2Reference> &references, const Control &last_control,
     double first_step_dt, bool octagon_wheel_clamp,
     bool *first_step_body_saturated, bool *first_step_wheel_saturated,
-    bool *first_step_increment_limited) {
+    bool *first_step_increment_limited, bool prioritize_linear) {
   const double effective_first_dt =
       (std::isfinite(first_step_dt) && first_step_dt > 0.0) ? first_step_dt
                                                             : config_.dt;
   first_step_saturation_ = SaturationReport{};
   first_step_increment_limited_ = false;
-  initializeControls(references, last_control, effective_first_dt);
+  initializeControls(references, last_control, effective_first_dt,
+                     prioritize_linear);
   std::vector<Control> nominal = warm_controls_;
   if (octagon_wheel_clamp && !isOmniXChassis(config_) &&
       config_.max_wheel_speed > 1e-6) {
     Control previous = last_control;
     for (int step = 0; step < config_.horizon; ++step) {
       const std::size_t idx = static_cast<std::size_t>(step);
-      Control candidate = nominal[idx];
-      const double oct_speed =
-          maxOctagonEquivalentSpeed(moduleVelocities(candidate));
-      if (oct_speed > config_.max_wheel_speed) {
-        candidate *= (config_.max_wheel_speed * (1.0 - 1e-6)) / oct_speed;
-        if (step == 0) {
-          first_step_saturation_.wheel = true;
-        }
+      bool oct_sat = false;
+      Control candidate = clampWheelSpeedOnly(
+          nominal[idx], prioritize_linear, true, &oct_sat);
+      if (oct_sat && step == 0) {
+        first_step_saturation_.wheel = true;
       }
       const double step_dt =
           Se2Model::controlTransitionDt(step, effective_first_dt, config_.dt);
       SaturationReport step_sat;
       bool step_inc = false;
-      candidate = clampIncrement(candidate, previous, step_dt, &step_sat, &step_inc);
+      candidate = clampIncrement(candidate, previous, step_dt, &step_sat,
+                                 &step_inc, prioritize_linear);
       const double post_oct =
           maxOctagonEquivalentSpeed(moduleVelocities(candidate));
       if (post_oct > config_.max_wheel_speed) {
@@ -298,8 +312,54 @@ void Se2MpcController::commitWarmControls(
  *       轮级限幅采用整体等比缩放，保证四轮速度向量仍来自同一车体 Twist，
  *       否则会破坏舵轮的瞬心一致性（实车表现为轮胎互相拖拽、打滑）。
  */
+Control Se2MpcController::clampWheelSpeedOnly(
+    const Control &control, bool prioritize_linear, bool octagon_limit,
+    bool *wheel_saturated) const {
+  if (config_.max_wheel_speed <= 1e-6) {
+    return control;
+  }
+  const auto metric = [this, octagon_limit](const Control &u) -> double {
+    if (octagon_limit && !isOmniXChassis(config_)) {
+      return maxOctagonEquivalentSpeed(moduleVelocities(u));
+    }
+    return maxModuleSpeed(u);
+  };
+  const double current_speed = metric(control);
+  if (current_speed <= config_.max_wheel_speed) {
+    return control;
+  }
+  if (wheel_saturated != nullptr) {
+    *wheel_saturated = true;
+  }
+  const double limit = octagon_limit ? config_.max_wheel_speed * (1.0 - 1e-6)
+                                     : config_.max_wheel_speed;
+  if (!prioritize_linear || std::abs(control(2)) <= 1e-9) {
+    return control * (limit / current_speed);
+  }
+  // 小陀螺平移线速度优先：先在保持 (vx, vy) 不变的前提下削减超额 wz；
+  // 仅当纯线速度本身超限时才将 wz 置零并等比缩放 (vx, vy)。
+  const Control linear_only(control(0), control(1), 0.0);
+  const double lin_speed = metric(linear_only);
+  if (lin_speed >= limit) {
+    return linear_only * (limit / lin_speed);
+  }
+  double lo = 0.0;
+  double hi = 1.0;
+  for (int it = 0; it < 16; ++it) {
+    const double mid = 0.5 * (lo + hi);
+    const Control trial(control(0), control(1), mid * control(2));
+    if (metric(trial) <= limit) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return Control(control(0), control(1), lo * control(2));
+}
+
 Control Se2MpcController::clampControl(const Control &control,
-                                       SaturationReport *report) const {
+                                       SaturationReport *report,
+                                       bool prioritize_linear) const {
   Control clamped = control;
   clamped(0) = std::clamp(clamped(0), -config_.max_vx, config_.max_vx);
   clamped(1) = std::clamp(clamped(1), -config_.max_vy, config_.max_vy);
@@ -308,13 +368,10 @@ Control Se2MpcController::clampControl(const Control &control,
       ((clamped - control).lpNorm<Eigen::Infinity>() > 1e-9)) {
     report->body = true;
   }
-  const double module_speed = maxModuleSpeed(clamped);
-  if (config_.max_wheel_speed > 1e-6 &&
-      module_speed > config_.max_wheel_speed) {
-    clamped *= config_.max_wheel_speed / module_speed;
-    if (report != nullptr) {
-      report->wheel = true;
-    }
+  bool wheel_sat = false;
+  clamped = clampWheelSpeedOnly(clamped, prioritize_linear, false, &wheel_sat);
+  if (wheel_sat && report != nullptr) {
+    report->wheel = true;
   }
   return clamped;
 }
@@ -454,7 +511,8 @@ Control Se2MpcController::clampIncrement(const Control &target,
                                          const Control &previous,
                                          double step_dt,
                                          SaturationReport *report,
-                                         bool *increment_limited) const {
+                                         bool *increment_limited,
+                                         bool prioritize_linear) const {
   const Control max_delta(config_.max_ax * step_dt,
                           config_.max_ay * step_dt,
                           config_.max_awz * step_dt);
@@ -495,8 +553,8 @@ Control Se2MpcController::clampIncrement(const Control &target,
   // 若仅因轮速超限未通过，尝试单轮缩放并投影回旋转系加速度盒。
   if (config_.max_wheel_speed > 1e-6 &&
       maxModuleSpeed(box_target) > config_.max_wheel_speed + 1e-9) {
-    const Control wheel_clamped =
-        clampToBox(clampControl(box_target, nullptr), box_lo, box_hi);
+    const Control wheel_clamped = clampToBox(
+        clampControl(box_target, nullptr, prioritize_linear), box_lo, box_hi);
     if (isStrictlyAdmissible(wheel_clamped)) {
       return wheel_clamped;
     }
@@ -661,7 +719,7 @@ Control Se2MpcController::clampIncrement(const Control &target,
  */
 void Se2MpcController::initializeControls(
     const std::vector<Se2Reference> &references, const Control &last_control,
-    double first_step_dt) {
+    double first_step_dt, bool prioritize_linear) {
   if (!has_warm_start_ ||
       static_cast<int>(warm_controls_.size()) != config_.horizon) {
     warm_controls_.assign(static_cast<std::size_t>(config_.horizon),
@@ -696,8 +754,8 @@ void Se2MpcController::initializeControls(
         step == 0 ? &first_step_increment_limited_ : nullptr;
     const double step_dt =
         Se2Model::controlTransitionDt(step, first_step_dt, config_.dt);
-    warm_controls_[static_cast<std::size_t>(step)] =
-        clampIncrement(seed, previous, step_dt, report, increment_limited);
+    warm_controls_[static_cast<std::size_t>(step)] = clampIncrement(
+        seed, previous, step_dt, report, increment_limited, prioritize_linear);
     previous = warm_controls_[static_cast<std::size_t>(step)];
   }
   has_warm_start_ = true;

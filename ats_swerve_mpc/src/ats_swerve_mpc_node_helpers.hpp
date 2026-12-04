@@ -274,6 +274,66 @@ inline bool snapshotCenterCellFree(
   return true;
 }
 
+inline bool checkSnapshotRotatingFootprintSafe(
+    const ats_navigation_interfaces::msg::PlanningMapSnapshot &snapshot,
+    double snap_x, double snap_y, double footprint_length,
+    double footprint_width, double footprint_safety_margin,
+    double extra_clearance_m) {
+  if (!std::isfinite(snap_x) || !std::isfinite(snap_y) ||
+      !std::isfinite(extra_clearance_m) || extra_clearance_m < 0.0) {
+    return false;
+  }
+  const double hx = 0.5 * std::max(0.0, footprint_length) +
+                    std::max(0.0, footprint_safety_margin);
+  const double hy = 0.5 * std::max(0.0, footprint_width) +
+                    std::max(0.0, footprint_safety_margin);
+  const double req_radius = std::hypot(hx, hy) + extra_clearance_m;
+  double center_esdf = 0.0;
+  if (!sampleSnapshotEsdfBilinear(snapshot, snap_x, snap_y, center_esdf,
+                                  nullptr) ||
+      center_esdf < req_radius) {
+    return false;
+  }
+  const double res = static_cast<double>(snapshot.info.resolution);
+  const auto &origin = snapshot.info.origin;
+  const double oyaw = tf2::getYaw(origin.orientation);
+  const double co = std::cos(oyaw);
+  const double so = std::sin(oyaw);
+  const double dx = snap_x - origin.position.x;
+  const double dy = snap_y - origin.position.y;
+  const double cx = (co * dx + so * dy) / res;
+  const double cy = (-so * dx + co * dy) / res;
+  // req_radius 已含 footprint_safety_margin 与 extra_clearance_m，且 center_esdf 已按格心校验。
+  const double r_cells = req_radius / res;
+  if (cx - r_cells < 0.0 || cy - r_cells < 0.0 ||
+      cx + r_cells >= static_cast<double>(snapshot.info.width) ||
+      cy + r_cells >= static_cast<double>(snapshot.info.height)) {
+    return false;
+  }
+  const int min_ix = static_cast<int>(std::floor(cx - r_cells));
+  const int max_ix = static_cast<int>(std::floor(cx + r_cells));
+  const int min_iy = static_cast<int>(std::floor(cy - r_cells));
+  const int max_iy = static_cast<int>(std::floor(cy + r_cells));
+  const double r_sq = r_cells * r_cells;
+  for (int iy = min_iy; iy <= max_iy; ++iy) {
+    const double cell_dy = static_cast<double>(iy) + 0.5 - cy;
+    for (int ix = min_ix; ix <= max_ix; ++ix) {
+      const double cell_dx = static_cast<double>(ix) + 0.5 - cx;
+      if (cell_dx * cell_dx + cell_dy * cell_dy > r_sq) {
+        continue;
+      }
+      const std::size_t index =
+          static_cast<std::size_t>(iy) * snapshot.info.width +
+          static_cast<std::size_t>(ix);
+      const int occ = snapshot.occupancy[index];
+      if (occ < 0 || occ >= snapshot.occupied_value_threshold) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 constexpr std::uint64_t kTelemetrySummaryInterval = 16;
 
 

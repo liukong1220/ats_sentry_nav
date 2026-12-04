@@ -317,7 +317,8 @@ bool AtsSwerveMpcNode::solveSqpRti(
     const ats_navigation_interfaces::msg::PlanningMapSnapshot *map_snapshot,
     const Eigen::Vector3d &snapshot_from_odom,
     ControlCycleTelemetrySample &telemetry, Se2MpcResult &out_result,
-    RolloutSafetyEvaluation &out_rollout_safety) {
+    RolloutSafetyEvaluation &out_rollout_safety,
+    bool prioritize_linear_velocity) {
   const auto sqp_start = std::chrono::steady_clock::now();
   if (!qp_solver_ || !qp_solver_->initialized()) {
     telemetry.status = LtvQpSolverStatus::kBackendUnavailable;
@@ -333,7 +334,7 @@ bool AtsSwerveMpcNode::solveSqpRti(
   std::vector<Control> nominal_controls = controller_->buildNominalControls(
       snapshot.references, snapshot.last_control_before_solve,
       snapshot.first_step_dt, true, &first_body_sat, &first_wheel_sat,
-      &first_inc_lim);
+      &first_inc_lim, prioritize_linear_velocity);
   std::vector<State> nominal_states = controller_->rolloutTrajectory(
       snapshot.current_state, nominal_controls,
       snapshot.last_control_before_solve, snapshot.first_step_dt);
@@ -475,7 +476,8 @@ bool AtsSwerveMpcNode::solveSqpRti(
         const double sdt = Se2Model::controlTransitionDt(
             step, snapshot.first_step_dt, controller_->config().dt);
         nominal_controls[idx] = controller_->clampStepIncrement(
-            candidate.controls[idx], prev_u, sdt);
+            candidate.controls[idx], prev_u, sdt, nullptr, nullptr, nullptr,
+            prioritize_linear_velocity);
         prev_u = nominal_controls[idx];
       }
       nominal_states = controller_->rolloutTrajectory(
@@ -604,7 +606,8 @@ bool AtsSwerveMpcNode::solveSqpRti(
   bool post_inc_lim = false;
   candidate.controls.front() = controller_->clampStepIncrement(
       candidate.controls.front(), snapshot.last_control_before_solve,
-      snapshot.first_step_dt, &post_body_sat, &post_wheel_sat, &post_inc_lim);
+      snapshot.first_step_dt, &post_body_sat, &post_wheel_sat, &post_inc_lim,
+      prioritize_linear_velocity);
   controller_->commitWarmControls(candidate.controls);
 
   out_result.success = true;

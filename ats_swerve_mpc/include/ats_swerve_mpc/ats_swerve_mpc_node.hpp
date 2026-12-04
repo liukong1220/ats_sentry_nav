@@ -29,6 +29,7 @@
 #include "geometry_msgs/msg/twist.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
+#include "rcl_interfaces/msg/set_parameters_result.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "std_msgs/msg/bool.hpp"
@@ -112,7 +113,19 @@ private:
       const Eigen::Vector3d &snapshot_from_odom,
       ControlCycleTelemetrySample &telemetry,
       Se2MpcResult &out_result,
-      RolloutSafetyEvaluation &out_rollout_safety);
+      RolloutSafetyEvaluation &out_rollout_safety,
+      bool prioritize_linear_velocity = false);
+  /** @brief 执行 MODE_IDLE_SPIN 或开阔终目标停靠期的 50 Hz 360° 安全自旋与 XY 锚点保持。 */
+  void runIdleSpinControlCycle(
+      const State &current, const Control &measured_velocity,
+      double actual_step_dt, std::chrono::steady_clock::time_point cycle_start,
+      double target_wz, const std::optional<Eigen::Vector2d> &explicit_anchor,
+      bool first_active_cycle);
+  /** @brief 运行期动态更新速度/加速度/执行器限幅（适配裁判系统功率动态限幅）。 */
+  rcl_interfaces::msg::SetParametersResult onSetParameters(
+      const std::vector<rclcpp::Parameter> &parameters);
+  /** @brief 在控制周期起点将已校验的运行期动力学参数应用到控制器。 */
+  void applyPendingDynamicConfig();
   bool mapExecutionValidLocked(
       const ats_navigation_interfaces::msg::ExecutionCommand & command) const;
   /** @brief 处理 legacy emergency stop；false 不能越过结构化 ExecutionCommand 授权。 */
@@ -209,6 +222,9 @@ private:
   double footprint_length_ = 0.581;
   double footprint_width_ = 0.571;
   double footprint_safety_margin_ = 0.02;
+  double idle_spin_min_clearance_ = 0.02;
+  std::optional<Eigen::Vector2d> idle_spin_anchor_xy_;
+  std::optional<Se2MpcConfig> pending_dynamic_config_;
   LtvQpEsdfConfig qp_esdf_config_{};
   bool rollout_safety_enabled_ = true;
   double rollout_immediate_stop_horizon_sec_ = 0.20;
@@ -343,6 +359,8 @@ private:
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr
       control_telemetry_dump_service_;
   rclcpp::TimerBase::SharedPtr control_timer_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr
+      param_callback_handle_;
 };
 
 } // namespace ats_swerve_mpc

@@ -127,6 +127,7 @@ bool AtsSwerveMpcNode::installPath(
       return false;
     }
     trajectory_tracker_.setTrajectory(std::move(parsed));
+    idle_spin_anchor_xy_.reset();
     trajectory_frame_ =
         message.header.frame_id.empty() ? frame_id_ : message.header.frame_id;
     const double maximum_tracking_duration =
@@ -211,8 +212,11 @@ void AtsSwerveMpcNode::onExecutionCommand(
       std::max<std::int64_t>(0, command_age.nanoseconds());
   bool install_reference = false;
   bool keep_control_state = false;
+  bool accepted_idle_spin = false;
   bool stop = message->mode ==
     ats_navigation_interfaces::msg::ExecutionCommand::MODE_STOP;
+  const bool is_idle_spin = message->mode ==
+    ats_navigation_interfaces::msg::ExecutionCommand::MODE_IDLE_SPIN;
   {
     std::unique_lock<std::mutex> lock(trajectory_mutex_);
     if (message->manager_incarnation < last_execution_command_incarnation_) {
@@ -232,7 +236,7 @@ void AtsSwerveMpcNode::onExecutionCommand(
     }
     if (message->manager_incarnation > last_execution_command_incarnation_) {
       // Goal Manager 重启后其进程内 sequence 可以从头计数。新 incarnation 的首条
-      // 消息必须是 STOP，避免旧进程迟到的 EXECUTE 替换已受保护的 reference。
+      // 消息必须是 STOP，避免旧进程迟到的 EXECUTE/IDLE_SPIN 替换已受保护的 reference。
       if (!stop) {
         stop = true;
         active_execution_command_.reset();
@@ -277,6 +281,38 @@ void AtsSwerveMpcNode::onExecutionCommand(
     }
     if (stop) {
       active_execution_command_.reset();
+    } else if (is_idle_spin) {
+      const double max_wz = controller_->config().max_wz;
+      // 动态下调 max_wz（如裁判系统功率限幅）时仍允许进入静态小陀螺，执行侧自动限幅到 ±max_wz。
+      const bool rate_ok = std::isfinite(message->idle_spin_rate) &&
+        std::abs(message->idle_spin_rate) > 1e-3 && max_wz > 1e-3;
+      const bool gimbal_ok = !require_gimbal_status_ ||
+        (message->gimbal_request_sequence != 0 && gimbalExecutionValidLocked(*message));
+      const bool loc_ok = message->localization_epoch != 0 &&
+        (!require_localization_status_ ||
+         (localization_tracking_.load() && localization_epoch_ &&
+          *localization_epoch_ == message->localization_epoch));
+      if (!rate_ok ||
+          message->yaw_authority !=
+            ats_navigation_interfaces::msg::ExecutionCommand::YAW_AUTHORITY_SPIN ||
+          message->requires_gimbal_lock || !gimbal_ok ||
+          !mapReadyFreshLocked() || !loc_ok) {
+        stop = true;
+        active_execution_command_.reset();
+      } else {
+        const bool was_execute = active_execution_command_ &&
+          active_execution_command_->mode ==
+            ats_navigation_interfaces::msg::ExecutionCommand::MODE_EXECUTE;
+        if (was_execute && !trajectory_tracker_.empty()) {
+          idle_spin_anchor_xy_ = trajectory_tracker_.goal().head<2>();
+        }
+        trajectory_tracker_.clear();
+        trajectory_frame_ =
+          message->header.frame_id.empty() ? frame_id_ : message->header.frame_id;
+        active_execution_command_ = *message;
+        supersede_deadline_.reset();
+        accepted_idle_spin = true;
+      }
     } else if (message->mode !=
         ats_navigation_interfaces::msg::ExecutionCommand::MODE_EXECUTE ||
       message->goal_id == 0 || message->reference.poses.size() < 2 ||
@@ -344,6 +380,18 @@ void AtsSwerveMpcNode::onExecutionCommand(
       stop_command = CommandOrder{message->manager_incarnation, message->command_sequence};
     }
     engageFailStop(true, stop_command);
+    return;
+  }
+  if (accepted_idle_spin) {
+    RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "【静态小陀螺授权】TRACE execution_command accepted=1 mode=2 incarnation=%llu sequence=%llu "
+        "epoch=%llu idle_spin_rate=%.2f rad/s",
+        static_cast<unsigned long long>(message->manager_incarnation),
+        static_cast<unsigned long long>(message->command_sequence),
+        static_cast<unsigned long long>(message->localization_epoch),
+        message->idle_spin_rate);
+    fail_stop_engaged_.store(false);
     return;
   }
   if (install_reference &&
@@ -490,6 +538,12 @@ bool AtsSwerveMpcNode::activeExecutionValidLocked(
     return false;
   }
   const auto & command = *active_execution_command_;
+  if (command.mode == ats_navigation_interfaces::msg::ExecutionCommand::MODE_IDLE_SPIN) {
+    return mapReadyFreshLocked() && command.localization_epoch != 0 &&
+      (!require_localization_status_ ||
+       (localization_tracking_.load() && localization_epoch_ &&
+        *localization_epoch_ == command.localization_epoch));
+  }
   if (mapExecutionValidLocked(command)) {
     return true;
   }

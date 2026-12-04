@@ -383,6 +383,14 @@ bool TrajectoryTracker::sampleReference(
     reference.control.setZero();
     reference.world_velocity.setZero();
     reference.world_acceleration.setZero();
+    const double term_wz = terminalYawRate();
+    if (std::abs(term_wz) > 0.25) {
+      // 开阔终目标保持小陀螺自旋：越过末端时间后 XY 锚定终点，yaw 按末端自旋角速度连续外推，
+      // 避免 MPC 预测时域在到点前 2.6 s 提前刹停自旋。
+      const double dt_past = time - trajectory_.back().time;
+      reference.state(2) = normalizeAngle(trajectory_.back().state(2) + term_wz * dt_past);
+      reference.control(2) = term_wz;
+    }
     return true;
   }
   std::size_t upper = 1;

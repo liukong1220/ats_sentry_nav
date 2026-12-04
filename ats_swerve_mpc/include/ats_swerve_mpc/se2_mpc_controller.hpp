@@ -146,6 +146,12 @@ public:
 
   /** @brief 替换动力学和代价配置，并清空与旧配置不兼容的 warm start。 */
   void setConfig(const Se2MpcConfig &config);
+  /** @brief 运行期就地更新速度/加速度/执行器限幅（保留 warm start，适配电控裁判系统功率动态限幅）。 */
+  void updateKinematicLimits(double max_vx, double max_vy, double max_wz,
+                             double max_ax, double max_ay, double max_awz,
+                             double max_wheel_speed,
+                             double max_wheel_acceleration,
+                             double max_steer_rate);
   /** @brief 清空控制序列和内部 warm-start 状态，使下一周期回到确定性初始路径。 */
   void reset();
 
@@ -165,7 +171,8 @@ public:
       double first_step_dt, bool octagon_wheel_clamp = false,
       bool *first_step_body_saturated = nullptr,
       bool *first_step_wheel_saturated = nullptr,
-      bool *first_step_increment_limited = nullptr);
+      bool *first_step_increment_limited = nullptr,
+      bool prioritize_linear = false);
 
   /** @brief 将通过准入的 SQP-RTI 控制序列提交回共享 warm-start 缓冲。 */
   void commitWarmControls(const std::vector<Control> &controls);
@@ -181,11 +188,13 @@ public:
                              double step_dt,
                              bool *body_saturated = nullptr,
                              bool *wheel_saturated = nullptr,
-                             bool *increment_limited = nullptr) const;
+                             bool *increment_limited = nullptr,
+                             bool prioritize_linear = false) const;
 
   /** @brief 施加车体速度和真实四轮速度幅值限制。 */
-  Control clampBodyAndWheelLimits(const Control &control) const {
-    return clampControl(control);
+  Control clampBodyAndWheelLimits(const Control &control,
+                                  bool prioritize_linear = false) const {
+    return clampControl(control, nullptr, prioritize_linear);
   }
 
   /** @brief 计算给定车体控制下四轮中的最大轮速 [m/s]。 */
@@ -205,9 +214,15 @@ private:
     bool wheel = false;  // 单轮速度触及上限（等比缩放已触发）
   };
 
+  /** @brief 仅施加四轮轮速（或舵轮八边形线性化）上限；prioritize_linear 为 true 时先削减超额 wz。 */
+  Control clampWheelSpeedOnly(const Control &control,
+                              bool prioritize_linear = false,
+                              bool octagon_limit = false,
+                              bool *wheel_saturated = nullptr) const;
   /** @brief 施加车体速度和真实四轮速度幅值限制，并记录饱和来源。 */
   Control clampControl(const Control &control,
-                       SaturationReport *report = nullptr) const;
+                       SaturationReport *report = nullptr,
+                       bool prioritize_linear = false) const;
   /** @brief 计算四轮轮心速度中的最大模长，用于执行器速度门限。 */
   double maxModuleSpeed(const Control &control) const;
   /** @brief 将车体 Twist 映射为四个轮心的车体系二维速度向量。 */
@@ -219,11 +234,13 @@ private:
   Control clampIncrement(const Control &target, const Control &previous,
                          double step_dt,
                          SaturationReport *report = nullptr,
-                         bool *increment_limited = nullptr) const;
+                         bool *increment_limited = nullptr,
+                         bool prioritize_linear = false) const;
   /** @brief 生成有效参考控制 warm start，并逐步投影到真实执行器约束内。 */
   void initializeControls(const std::vector<Se2Reference> &references,
                           const Control &last_control,
-                          double first_step_dt);
+                          double first_step_dt,
+                          bool prioritize_linear = false);
 
   Se2MpcConfig config_;
   std::vector<Control> warm_controls_;
