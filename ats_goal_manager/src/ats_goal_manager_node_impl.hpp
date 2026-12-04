@@ -355,6 +355,7 @@ private:
   std::optional<std::chrono::steady_clock::time_point> last_idle_spin_gimbal_request_time_;
   bool fault_or_cancel_latched_{false};
   bool idle_spin_active_{false};
+  std::optional<std::pair<double, double>> idle_spin_unsafe_latch_xy_;
   std::optional<YawAuthorityRequest> pending_yaw_authority_request_;
   std::optional<GimbalYawStatus> gimbal_status_;
   bool map_ready_signal_{false};

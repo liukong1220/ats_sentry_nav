@@ -52,6 +52,7 @@ void AtsGoalManagerNode::finishActive(std::uint8_t result_code, const std::strin
     terminal_converged_since_.reset();
     if (terminal_state == GoalLifecycleState::kSucceeded) {
       fault_or_cancel_latched_ = false;
+      idle_spin_unsafe_latch_xy_.reset();
       if (prev_spin_request_seq &&
           gimbalStatusSatisfiesLocked(
             ExecutionCommand::YAW_AUTHORITY_SPIN, false, 0, *prev_spin_request_seq)) {
@@ -392,9 +393,18 @@ bool AtsGoalManagerNode::idleSpinEnvironmentReadyLocked() const {
   if (snapshot_pose == nullptr) {
     return false;
   }
-  const double required_extra_clearance = idle_spin_active_
+  double required_extra_clearance = idle_spin_active_
     ? std::max(0.0, idle_spin_min_clearance_ - 0.015)
     : idle_spin_min_clearance_;
+  if (!idle_spin_active_ && idle_spin_unsafe_latch_xy_.has_value()) {
+    const double latch_dx = snapshot_pose->position.x - idle_spin_unsafe_latch_xy_->first;
+    const double latch_dy = snapshot_pose->position.y - idle_spin_unsafe_latch_xy_->second;
+    if (std::hypot(latch_dx, latch_dy) < 0.15) {
+      // 同一停靠点曾因 360° 净空不足急停退出时，要求净空高于门限 +0.06 m（> 1 格 0.05 m）才允许重入，
+      // 防止临界台沿处高速自旋与急停反复切换引发侧滑漂移。
+      required_extra_clearance = idle_spin_min_clearance_ + 0.06;
+    }
+  }
   const auto safety = checkPlanningSnapshotRotatingFootprint(
     *planning_snapshot_, *snapshot_pose,
     planning_snapshot_safety_params_, required_extra_clearance);

@@ -581,6 +581,13 @@ void AtsGoalManagerNode::onPlanningSnapshot(const PlanningMapSnapshot::SharedPtr
       active_goal_->recovering = true;
       suspend_goal_id = active_goal_->id;
     } else if (idle_spin_active_ && !idleSpinEnvironmentReadyLocked()) {
+      if (has_current_planning_pose_) {
+        idle_spin_unsafe_latch_xy_ = {
+          current_planning_pose_.pose.position.x, current_planning_pose_.pose.position.y};
+      } else if (has_current_pose_) {
+        idle_spin_unsafe_latch_xy_ = {
+          current_pose_.pose.position.x, current_pose_.pose.position.y};
+      }
       active_idle_spin_command_.reset();
       idle_spin_active_ = false;
       fail_stop_ = true;

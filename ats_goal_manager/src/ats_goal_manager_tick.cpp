@@ -668,6 +668,7 @@ void AtsGoalManagerNode::onTick() {
       }
     } else if (idleSpinEnvironmentReadyLocked()) {
       if (canAuthorizeIdleSpinLocked()) {
+        idle_spin_unsafe_latch_xy_.reset();
         active_idle_spin_command_ = buildIdleSpinCommandLocked();
         idle_spin_active_ = true;
         fail_stop_ = false;
@@ -685,6 +686,13 @@ void AtsGoalManagerNode::onTick() {
       }
     } else {
       if (idle_spin_active_) {
+        if (has_current_planning_pose_) {
+          idle_spin_unsafe_latch_xy_ = {
+            current_planning_pose_.pose.position.x, current_planning_pose_.pose.position.y};
+        } else if (has_current_pose_) {
+          idle_spin_unsafe_latch_xy_ = {
+            current_pose_.pose.position.x, current_pose_.pose.position.y};
+        }
         noteStopReason("idle_spin_environment_unavailable");
       }
       active_idle_spin_command_.reset();
