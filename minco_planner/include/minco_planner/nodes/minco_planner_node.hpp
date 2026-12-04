@@ -39,6 +39,7 @@
 #include "minco_planner/trajectory/yaw_spline_planner.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "nav_msgs/msg/path.hpp"
+#include "rcl_interfaces/msg/set_parameters_result.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/bool.hpp"
 #include "tf2_ros/buffer.h"
@@ -235,6 +236,9 @@ private:
   void invalidatePlannerStatusLocked(std::uint8_t failure_reason, std::uint64_t generation);
   void invalidateMapLocked();
   void declareAndLoadParams();
+  rcl_interfaces::msg::SetParametersResult onSetParameters(
+    const std::vector<rclcpp::Parameter> & parameters);
+  void applyPendingDynamicParameters();
 
   std::string grid_topic_ = "traversability_grid";
   // Non-empty: subscribe to the numeric planning snapshot and ignore grid_topic.
@@ -405,12 +409,36 @@ private:
   double frontier_taboo_ttl_sec_{180.0};
   std::optional<double> resolveLidarFovYawOffsetRad();
   MincoTrajectoryOptimizer optimizer_;
+  MincoTrajectoryOptimizerParams optimizer_params_{};
   YawSplinePlanner yaw_planner_;
+  YawSplinePlannerParams yaw_params_{};
   /// 同一套航向参数，只多一项 narrow_start_hold_length；planYaw 在两版之间按足迹冲突选。
   YawSplinePlanner narrow_start_hold_yaw_planner_;
   double narrow_start_hold_length_ = 0.0;
   TunnelYawParams tunnel_yaw_params_{};
   WheelSpeedTimeScalingParams wheel_speed_time_scaling_params_{};
+  struct DynamicKinematicParams
+  {
+    double reference_speed{3.0};
+    double max_velocity{3.0};
+    double max_acceleration{2.0};
+    double max_lateral_acceleration{2.0};
+    double max_jerk{12.0};
+    double yaw_rate_limit{3.0};
+    double yaw_acceleration_limit{2.0};
+    double wheel_speed_limit{2.75};
+    bool spin_enabled{true};
+    double spin_rate{3.0};
+    double spin_min_rate{1.0};
+    double spin_min_clearance{0.20};
+    double spin_angular_accel{2.0};
+    double spin_blend_rate_limit{2.5};
+    bool spin_keep_at_open_goal{true};
+  };
+  std::mutex dynamic_param_mutex_;
+  DynamicKinematicParams dynamic_kinematic_params_{};
+  bool dynamic_params_dirty_{false};
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_callback_handle_;
   /// 提交门使用的矩形足迹参数副本。目标位姿准入必须用同一份参数，否则"终点可行"
   /// 与"轨迹可行"会用两套几何判定。
   FootprintSafetyParams footprint_params_{};

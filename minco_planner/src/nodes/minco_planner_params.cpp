@@ -49,11 +49,13 @@ void MincoPlannerNode::declareAndLoadParams()
   declare_parameter<bool>("force_body_yaw_follow", force_body_yaw_follow_);
   declare_parameter<bool>("spin_enabled", spin_policy_.enabled);
   declare_parameter<double>("spin_rate", spin_yaw_params_.rate);
+  declare_parameter<double>("spin_min_rate", spin_yaw_params_.min_rate);
   declare_parameter<double>("spin_min_clearance", spin_policy_.min_clearance);
   declare_parameter<double>("spin_align_lookahead", spin_policy_.align_lookahead_m);
   declare_parameter<double>("spin_blend_rate_limit", spin_yaw_params_.blend_rate_limit);
   declare_parameter<double>("spin_angular_accel", spin_yaw_params_.angular_accel);
   declare_parameter<double>("spin_resume_after", spin_yaw_params_.resume_after_narrow_m);
+  declare_parameter<bool>("spin_keep_at_open_goal", true);
   declare_parameter<std::string>("global_frame", global_frame_);
   declare_parameter<std::string>("robot_frame", robot_frame_);
   declare_parameter<std::string>("lidar_frame", lidar_frame_);
@@ -405,14 +407,17 @@ void MincoPlannerNode::declareAndLoadParams()
   get_parameter("force_body_yaw_follow", force_body_yaw_follow_);
   get_parameter("spin_enabled", spin_policy_.enabled);
   get_parameter("spin_rate", spin_yaw_params_.rate);
+  get_parameter("spin_min_rate", spin_yaw_params_.min_rate);
   get_parameter("spin_min_clearance", spin_policy_.min_clearance);
   get_parameter("spin_align_lookahead", spin_policy_.align_lookahead_m);
   get_parameter("spin_blend_rate_limit", spin_yaw_params_.blend_rate_limit);
   get_parameter("spin_angular_accel", spin_yaw_params_.angular_accel);
   get_parameter("spin_resume_after", spin_yaw_params_.resume_after_narrow_m);
+  get_parameter("spin_keep_at_open_goal", spin_yaw_params_.keep_at_open_goal);
   spin_policy_.min_clearance = std::max(0.0, spin_policy_.min_clearance);
   spin_policy_.align_lookahead_m = std::max(0.0, spin_policy_.align_lookahead_m);
   spin_yaw_params_.rate = std::max(0.0, spin_yaw_params_.rate);
+  spin_yaw_params_.min_rate = std::clamp(spin_yaw_params_.min_rate, 0.0, spin_yaw_params_.rate);
   spin_yaw_params_.min_clearance = spin_policy_.min_clearance;
   get_parameter("global_frame", global_frame_);
   get_parameter("robot_frame", robot_frame_);
@@ -843,7 +848,8 @@ void MincoPlannerNode::declareAndLoadParams()
   optimizer_params.clearance_speed_low = wheel_speed_time_scaling_params_.clearance_speed_low;
   optimizer_params.clearance_speed_high = wheel_speed_time_scaling_params_.clearance_speed_high;
   wheel_speed_time_scaling_params_.clearance_speed_max = optimizer_params_cached_speed_;
-  optimizer_.setParams(optimizer_params);
+  optimizer_params_ = optimizer_params;
+  optimizer_.setParams(optimizer_params_);
   // 4 阶对称（切线 ±pi/2 等价）只对正方形足迹成立；非正方形时 ±pi/2 会把长边横进
   // 通道，这里回退到 2 阶，fail-closed。
   const bool square_footprint = std::abs(footprint_length_ - footprint_width_) <= 1e-3;
@@ -856,14 +862,134 @@ void MincoPlannerNode::declareAndLoadParams()
       yaw_params.tangent_symmetry_order, footprint_length_, footprint_width_);
     yaw_params.tangent_symmetry_order = 2;
   }
-  yaw_planner_.setParams(yaw_params);
-  YawSplinePlannerParams narrow_start_hold_params = yaw_params;
+  yaw_params_ = yaw_params;
+  yaw_planner_.setParams(yaw_params_);
+  YawSplinePlannerParams narrow_start_hold_params = yaw_params_;
   narrow_start_hold_params.narrow_start_hold_length = narrow_start_hold_length_;
   narrow_start_hold_yaw_planner_.setParams(narrow_start_hold_params);
   // 缓存一份给目标位姿准入用，保证两者的矩形几何完全一致。
   footprint_params_ = footprint_params;
   safety_checker_.setParams(footprint_params);
   collision_repair_.setParams(repair_params);
+  {
+    std::lock_guard<std::mutex> lock(dynamic_param_mutex_);
+    dynamic_kinematic_params_.reference_speed = optimizer_params_.reference_speed;
+    dynamic_kinematic_params_.max_velocity = optimizer_params_.max_velocity;
+    dynamic_kinematic_params_.max_acceleration = optimizer_params_.max_acceleration;
+    dynamic_kinematic_params_.max_lateral_acceleration = optimizer_params_.max_lateral_acceleration;
+    dynamic_kinematic_params_.max_jerk = optimizer_params_.max_jerk;
+    dynamic_kinematic_params_.yaw_rate_limit = yaw_params_.yaw_rate_limit;
+    dynamic_kinematic_params_.yaw_acceleration_limit = yaw_params_.yaw_acceleration_limit;
+    dynamic_kinematic_params_.wheel_speed_limit = wheel_speed_time_scaling_params_.wheel_speed_limit;
+    dynamic_kinematic_params_.spin_enabled = spin_policy_.enabled;
+    dynamic_kinematic_params_.spin_rate = spin_yaw_params_.rate;
+    dynamic_kinematic_params_.spin_min_rate = spin_yaw_params_.min_rate;
+    dynamic_kinematic_params_.spin_min_clearance = spin_policy_.min_clearance;
+    dynamic_kinematic_params_.spin_angular_accel = spin_yaw_params_.angular_accel;
+    dynamic_kinematic_params_.spin_blend_rate_limit = spin_yaw_params_.blend_rate_limit;
+    dynamic_kinematic_params_.spin_keep_at_open_goal = spin_yaw_params_.keep_at_open_goal;
+    dynamic_params_dirty_ = false;
+  }
+}
+
+rcl_interfaces::msg::SetParametersResult MincoPlannerNode::onSetParameters(
+  const std::vector<rclcpp::Parameter> & parameters)
+{
+  rcl_interfaces::msg::SetParametersResult result;
+  result.successful = true;
+  DynamicKinematicParams next;
+  {
+    std::lock_guard<std::mutex> lock(dynamic_param_mutex_);
+    next = dynamic_kinematic_params_;
+  }
+  const auto readDouble = [&](const rclcpp::Parameter & p, double & out, bool positive) {
+      if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE &&
+        p.get_type() != rclcpp::ParameterType::PARAMETER_INTEGER)
+      {
+        result.successful = false;
+        result.reason = p.get_name() + " must be numeric (SI)";
+        return false;
+      }
+      const double v = p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER ?
+        static_cast<double>(p.as_int()) : p.as_double();
+      if (!std::isfinite(v) || (positive ? v <= 0.0 : v < 0.0)) {
+        result.successful = false;
+        result.reason = p.get_name() + (positive ? " must be > 0 (SI)" : " must be >= 0 (SI)");
+        return false;
+      }
+      out = v;
+      return true;
+    };
+  bool touched = false;
+  for (const auto & p : parameters) {
+    const auto & n = p.get_name();
+    if (n == "reference_speed") { if (!readDouble(p, next.reference_speed, true)) return result; touched = true; }
+    else if (n == "max_velocity") { if (!readDouble(p, next.max_velocity, true)) return result; touched = true; }
+    else if (n == "max_acceleration") { if (!readDouble(p, next.max_acceleration, true)) return result; touched = true; }
+    else if (n == "max_lateral_acceleration") { if (!readDouble(p, next.max_lateral_acceleration, true)) return result; touched = true; }
+    else if (n == "max_jerk") { if (!readDouble(p, next.max_jerk, true)) return result; touched = true; }
+    else if (n == "yaw_rate_limit") { if (!readDouble(p, next.yaw_rate_limit, true)) return result; touched = true; }
+    else if (n == "yaw_acceleration_limit") { if (!readDouble(p, next.yaw_acceleration_limit, true)) return result; touched = true; }
+    else if (n == "wheel_speed_time_scaling_limit") { if (!readDouble(p, next.wheel_speed_limit, false)) return result; touched = true; }
+    else if (n == "spin_rate") { if (!readDouble(p, next.spin_rate, false)) return result; touched = true; }
+    else if (n == "spin_min_rate") { if (!readDouble(p, next.spin_min_rate, false)) return result; touched = true; }
+    else if (n == "spin_min_clearance") { if (!readDouble(p, next.spin_min_clearance, false)) return result; touched = true; }
+    else if (n == "spin_angular_accel") { if (!readDouble(p, next.spin_angular_accel, true)) return result; touched = true; }
+    else if (n == "spin_blend_rate_limit") { if (!readDouble(p, next.spin_blend_rate_limit, true)) return result; touched = true; }
+    else if (n == "spin_enabled" || n == "spin_keep_at_open_goal") {
+      if (p.get_type() != rclcpp::ParameterType::PARAMETER_BOOL) {
+        result.successful = false; result.reason = n + " must be bool"; return result;
+      }
+      (n == "spin_enabled" ? next.spin_enabled : next.spin_keep_at_open_goal) = p.as_bool();
+      touched = true;
+    }
+  }
+  if (touched) {
+    next.spin_min_rate = std::min(next.spin_min_rate, next.spin_rate);
+    std::lock_guard<std::mutex> lock(dynamic_param_mutex_);
+    dynamic_kinematic_params_ = next;
+    dynamic_params_dirty_ = true;
+  }
+  return result;
+}
+
+void MincoPlannerNode::applyPendingDynamicParameters()
+{
+  DynamicKinematicParams next;
+  {
+    std::lock_guard<std::mutex> lock(dynamic_param_mutex_);
+    if (!dynamic_params_dirty_) { return; }
+    next = dynamic_kinematic_params_;
+    dynamic_params_dirty_ = false;
+  }
+  optimizer_params_.reference_speed = next.reference_speed;
+  optimizer_params_.max_velocity = next.max_velocity;
+  optimizer_params_.initial_state_max_speed = next.max_velocity;
+  optimizer_params_.max_acceleration = next.max_acceleration;
+  optimizer_params_.max_lateral_acceleration = next.max_lateral_acceleration;
+  optimizer_params_.max_jerk = next.max_jerk;
+  optimizer_params_cached_speed_ = std::min(next.max_velocity, next.reference_speed);
+  optimizer_params_cached_max_accel_ = next.max_acceleration;
+  optimizer_params_cached_lat_accel_ = next.max_lateral_acceleration;
+  wheel_speed_time_scaling_params_.wheel_speed_limit = next.wheel_speed_limit;
+  wheel_speed_time_scaling_params_.clearance_speed_max = optimizer_params_cached_speed_;
+  optimizer_.setParams(optimizer_params_);
+  yaw_params_.yaw_rate_limit = next.yaw_rate_limit;
+  yaw_params_.yaw_acceleration_limit = next.yaw_acceleration_limit;
+  yaw_planner_.setParams(yaw_params_);
+  YawSplinePlannerParams hold_params = yaw_params_;
+  hold_params.narrow_start_hold_length = narrow_start_hold_length_;
+  narrow_start_hold_yaw_planner_.setParams(hold_params);
+  terminal_yaw_relocation_params_.yaw_rate_limit = next.yaw_rate_limit;
+  terminal_yaw_relocation_params_.yaw_acceleration_limit = next.yaw_acceleration_limit;
+  spin_policy_.enabled = next.spin_enabled;
+  spin_policy_.min_clearance = next.spin_min_clearance;
+  spin_yaw_params_.rate = next.spin_rate;
+  spin_yaw_params_.min_rate = std::clamp(next.spin_min_rate, 0.0, next.spin_rate);
+  spin_yaw_params_.min_clearance = next.spin_min_clearance;
+  spin_yaw_params_.angular_accel = next.spin_angular_accel;
+  spin_yaw_params_.blend_rate_limit = next.spin_blend_rate_limit;
+  spin_yaw_params_.keep_at_open_goal = next.spin_keep_at_open_goal;
 }
 
 

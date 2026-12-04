@@ -771,7 +771,7 @@ GridSearchResult MincoPlannerNode::planMaplessRoute(
       // (> 1 planning cell) so 5 cm grid quantization never lets a blind-spot spin graze a wall.
       FootprintSafetyParams scan_turn_fp = footprint_params_;
       scan_turn_fp.safety_margin += 0.06;
-      const double step_radii[4] = {0.20, 0.35, 0.50, 0.16};
+      const double step_radii[6] = {0.20, 0.35, 0.50, 0.75, 1.00, 0.16};
       const double angle_offsets[8] = {
         M_PI, 0.75 * M_PI, -0.75 * M_PI, 0.5 * M_PI, -0.5 * M_PI,
         0.25 * M_PI, -0.25 * M_PI, 0.0};

@@ -18,16 +18,20 @@ namespace minco_planner
 
 struct SpinYawParams
 {
-  double rate = 3.0;           // 自旋角速度 [rad/s]，正为逆时针。
-  double min_clearance = 0.30; // 低于该足迹净空的点不自旋。
+  double rate = 3.0;           // 期望小陀螺自旋角速度 [rad/s]，ROS 右手系 +z（逆时针为正）。
+  double min_rate = 1.0;       // 线速度优先分配下的最小保底自旋角速度 [rad/s]（0 = 极限高速可降旋至 0）。
+  double min_clearance = 0.20; // 低于该矩形足迹净空 [m] 的点不自旋。
   double blend_rate_limit = 2.5;  // 退出自旋回到规划 yaw 时的最大角速度 [rad/s]。
-  double initial_rate = 0.0;      // 起点已有的自旋角速度 [rad/s]；连续自旋的重规划传 rate。
-  double angular_accel = 1.0e3;   // 自旋加速度上限 [rad/s^2]；默认近似瞬时。
-  double stop_before_narrow_m = 0.0;   // 非净空点前这么远（弧长）停止自旋并回到规划 yaw。
-  double resume_after_narrow_m = 0.0;  // 离开非净空点这么远（弧长）后才重新自旋。
+  double initial_rate = 0.0;      // 起点已有的自旋角速度 [rad/s]；连续自旋的重规划传实测/承诺初速。
+  double angular_accel = 2.0;     // 自旋角加速度上限 [rad/s^2]。
+  double stop_before_narrow_m = 0.0;   // 非净空点前这么远（弧长 [m]）停止自旋并回到规划 yaw。
+  double resume_after_narrow_m = 0.0;  // 离开非净空点这么远（弧长 [m]）后才重新自旋。
   double sample_period = 0.10;         // 终点停旋/对齐尾段的采样周期 [s]，与 terminal_yaw_sample_period 一致。
-  bool align_terminal_yaw = true;      // 真正终目标需停旋并对齐 goal_yaw；滚动中间 partial 子目标仅平滑降旋不附加原地对角。
-  double stop_before_goal_m = 1.35;    // 终目标前提前开始停旋并对齐目标角（弧长），与减速段重叠而非到点后再原地停旋。
+  bool align_terminal_yaw = true;      // 真正终目标（非开阔持续自旋时）需停旋并对齐 goal_yaw；滚动 partial 子目标仅平滑降旋不附加原地对角。
+  bool keep_at_open_goal = false;      // 开阔终目标到达后保持小陀螺自旋，不提前停旋对角，与 MODE_IDLE_SPIN 无缝衔接。
+  double stop_before_goal_m = 1.35;    // 需对角终目标前提前开始停旋的弧长 [m]，与减速段重叠而非到点后再原地停旋。
+  double wheel_speed_limit = 0.0;      // 单轮线速度上限 [m/s]（<=0 关闭线速度优先自旋分配）。
+  double wheel_radius_eff = 0.0;       // 轮心分布圆等效半径 hypot(x, y) [m]，用于相角无关轮速余量计算。
 };
 
 inline double wrapAngle(double angle)
@@ -137,11 +141,8 @@ inline bool applySpinYaw(
   {
     return false;
   }
-  // 终点附近极短平移微调（< 0.40 m 且初始未在自旋）不凭空起旋，避免先背离目标角再反向回正。
+  // 终点附近极短平移微调（< 0.40 m 且初始未在自旋）在需对角模式下不凭空起旋，避免先背离目标角再反向回正。
   const double travel_distance = points[terminal_begin].s - points.front().s;
-  if (terminal_stop && travel_distance < 0.40 && std::abs(params.initial_rate) <= 0.25) {
-    return false;
-  }
   std::vector<char> spin_ok(n, 0);
   double last_narrow_s = -std::numeric_limits<double>::infinity();
   for (std::size_t i = 0; i < n; ++i) {
@@ -163,16 +164,6 @@ inline bool applySpinYaw(
       spin_ok[k] = 0;
     }
   }
-  if (terminal_stop && params.align_terminal_yaw && params.stop_before_goal_m > 0.0 &&
-    travel_distance > params.stop_before_goal_m)
-  {
-    const double goal_stop_s = points[terminal_begin].s - params.stop_before_goal_m;
-    for (std::size_t i = 0; i <= terminal_begin; ++i) {
-      if (points[i].s >= goal_stop_s) {
-        spin_ok[i] = 0;
-      }
-    }
-  }
   if (tunnels != nullptr && tunnel_params != nullptr && tunnel_params->enabled) {
     for (const auto & tunnel : *tunnels) {
       const double dyn_pre = computeDynamicPreAlignDistance(
@@ -189,9 +180,56 @@ inline bool applySpinYaw(
       }
     }
   }
+  // 开阔终目标保持小陀螺自旋（不提前停旋对角），与 GoalManager 的 MODE_IDLE_SPIN 无缝衔接；
+  // 窄区/隧道/靠墙终目标（spin_ok[terminal_begin]==0）或未知前沿子目标仍严格停旋对齐。
+  const bool keep_open_terminal_spin =
+    terminal_stop && params.keep_at_open_goal && spin_ok[terminal_begin] != 0;
+  if (terminal_stop && !keep_open_terminal_spin &&
+    travel_distance < 0.40 && std::abs(params.initial_rate) <= 0.25)
+  {
+    return false;
+  }
+  if (terminal_stop && !keep_open_terminal_spin && params.align_terminal_yaw &&
+    params.stop_before_goal_m > 0.0 && travel_distance > params.stop_before_goal_m)
+  {
+    const double goal_stop_s = points[terminal_begin].s - params.stop_before_goal_m;
+    for (std::size_t i = 0; i <= terminal_begin; ++i) {
+      if (points[i].s >= goal_stop_s) {
+        spin_ok[i] = 0;
+      }
+    }
+  }
 
   const double accel = std::max(0.0, params.angular_accel);
   const double blend = std::max(0.0, params.blend_rate_limit);
+  const double min_spin = std::clamp(
+    std::isfinite(params.min_rate) ? params.min_rate : 0.0, 0.0, params.rate);
+  const bool use_wheel_headroom =
+    std::isfinite(params.wheel_speed_limit) && params.wheel_speed_limit > 1e-6 &&
+    std::isfinite(params.wheel_radius_eff) && params.wheel_radius_eff > 1e-6;
+  const std::size_t spin_end = terminal_stop ? terminal_begin : n - 1;
+  // 线速度优先自旋角速度分配：按相角无关轮速余量 (v_w_lim - v_i) / R_eff 设定目标自旋率，
+  // 仅在 v_i + min_spin * R_eff > v_w_lim 时才留给下游轮速缩放，并做反向角加速度前瞻避免加速段突降。
+  std::vector<double> target_rates(spin_end + 1, params.rate);
+  if (use_wheel_headroom) {
+    for (std::size_t i = 0; i <= spin_end; ++i) {
+      if (!spin_ok[i]) {
+        target_rates[i] = 0.0;
+        continue;
+      }
+      const double linear_speed = std::hypot(points[i].vx, points[i].vy);
+      const double avail_rate =
+        std::max(0.0, (params.wheel_speed_limit - linear_speed) / params.wheel_radius_eff);
+      target_rates[i] = std::clamp(avail_rate, min_spin, params.rate);
+    }
+    for (std::size_t k = spin_end; k > 0; --k) {
+      if (spin_ok[k - 1] && spin_ok[k]) {
+        const double dt = std::max(0.0, points[k].t - points[k - 1].t);
+        target_rates[k - 1] = std::min(target_rates[k - 1], target_rates[k] + accel * dt);
+      }
+    }
+  }
+
   const double initial = std::clamp(params.initial_rate, 0.0, params.rate);
   bool following = !(initial > 0.0);
   double yaw = wrapAngle(points.front().yaw);
@@ -201,7 +239,6 @@ inline bool applySpinYaw(
     points.front().yaw_rate = initial;
   }
   bool any_spin = false;
-  const std::size_t spin_end = terminal_stop ? terminal_begin : n - 1;
   for (std::size_t i = 1; i <= spin_end; ++i) {
     auto & point = points[i];
     const double dt = std::max(0.0, point.t - points[i - 1].t);
@@ -209,7 +246,7 @@ inline bool applySpinYaw(
     const double planned = point.yaw;
     if (spin_ok[i]) {
       following = false;
-      rate = std::min(params.rate, rate + dv);
+      rate = std::clamp(target_rates[i], std::max(0.0, rate - dv), std::min(params.rate, rate + dv));
       yaw += rate * dt;
       any_spin = true;
     } else if (following) {
@@ -243,8 +280,10 @@ inline bool applySpinYaw(
   }
   if (terminal_stop) {
     points.resize(terminal_begin + 1);
-    if (!appendSpinTerminalGoal(candidate, terminal.yaw, terminal.t, params)) {
-      return false;
+    if (!keep_open_terminal_spin) {
+      if (!appendSpinTerminalGoal(candidate, terminal.yaw, terminal.t, params)) {
+        return false;
+      }
     }
   }
   trajectory = std::move(candidate);

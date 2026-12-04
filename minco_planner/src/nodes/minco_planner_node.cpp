@@ -14,6 +14,8 @@ MincoPlannerNode::MincoPlannerNode(const rclcpp::NodeOptions & options)
   tf_listener_(std::make_shared<tf2_ros::TransformListener>(*tf_buffer_))
 {
   declareAndLoadParams();
+  param_callback_handle_ = add_on_set_parameters_callback(
+    std::bind(&MincoPlannerNode::onSetParameters, this, std::placeholders::_1));
 
   planning_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   map_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);

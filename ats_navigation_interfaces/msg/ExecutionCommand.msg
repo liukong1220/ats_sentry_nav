@@ -3,7 +3,11 @@
 std_msgs/Header header
 uint8 MODE_STOP=0
 uint8 MODE_EXECUTE=1
+# Controlled in-place idle spin authorized in open known-free space (kIdle/kSucceeded).
+uint8 MODE_IDLE_SPIN=2
 uint8 mode
+# Requested body +z angular velocity [rad/s] (ROS REP-103 CCW positive) when mode==MODE_IDLE_SPIN.
+float64 idle_spin_rate
 # Monotonic steady-clock token generated once per Goal Manager process. A new
 # incarnation must first publish MODE_STOP before consumers accept its commands.
 uint64 manager_incarnation

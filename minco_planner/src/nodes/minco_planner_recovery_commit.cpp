@@ -721,9 +721,7 @@ void MincoPlannerNode::finalizeAndCommitReference(
     // 无图探索段默认先置 BODY_YAW_FOLLOW（面向雷达视野），开阔安全区若小陀螺通过门禁则升为 SPIN。
     yaw_authority = ats_navigation_interfaces::msg::PlannerStatus::YAW_AUTHORITY_BODY_YAW_FOLLOW;
   }
-  if (spin_policy_.enabled && !force_body_yaw_follow_ && !robot_in_or_arming_tunnel &&
-    !search_result.scan_turn)
-  {
+  if (spin_policy_.enabled && !force_body_yaw_follow_ && !search_result.scan_turn) {
     ReferenceTrajectory spun = reference;
     if (const auto * bsq = map_snapshot->blocked_squared_cells.get();
       bsq && bsq->size() == planning_grid.data.size() && planning_grid.info.resolution > 0.0)
@@ -740,8 +738,13 @@ void MincoPlannerNode::finalizeAndCommitReference(
     SpinYawParams spin_params = spin_yaw_params_;
     spin_params.initial_rate = replan_start.yaw_rate;
     spin_params.stop_before_narrow_m = spin_policy_.align_lookahead_m;
-    // 无图探索段末尾也退出自旋对齐雷达前向，避免在未知前沿/洞口背向盲区停靠。
+    spin_params.wheel_speed_limit = wheel_speed_time_scaling_params_.wheel_speed_limit;
+    spin_params.wheel_radius_eff = std::hypot(
+      wheel_speed_time_scaling_params_.wheel_offset_x, wheel_speed_time_scaling_params_.wheel_offset_y);
+    // 无图探索段末尾退出自旋对齐雷达前向；开阔终目标按配置保持小陀螺无缝衔接 MODE_IDLE_SPIN。
     spin_params.align_terminal_yaw = ctx.active_is_final_goal || exploration_lidar_fov.has_value();
+    spin_params.keep_at_open_goal = spin_yaw_params_.keep_at_open_goal &&
+      ctx.active_is_final_goal && !search_result.partial && !exploration_lidar_fov.has_value();
     bool spin_ok = applySpinYaw(
       spun, spin_params, forward_tunnels.empty() ? nullptr : &forward_tunnels, &tunnel_yaw_params_);
     const bool attempted = spin_ok;
@@ -759,7 +762,9 @@ void MincoPlannerNode::finalizeAndCommitReference(
       quality = quality_evaluator_.evaluate(
         reference, clearance_esdf.get(), footprintSamples(planning_grid),
         selected_trace.segment_durations);
-      yaw_authority = ats_navigation_interfaces::msg::PlannerStatus::YAW_AUTHORITY_SPIN;
+      if (!robot_in_or_arming_tunnel) {
+        yaw_authority = ats_navigation_interfaces::msg::PlannerStatus::YAW_AUTHORITY_SPIN;
+      }
     } else if (attempted) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), log_throttle_ms_,

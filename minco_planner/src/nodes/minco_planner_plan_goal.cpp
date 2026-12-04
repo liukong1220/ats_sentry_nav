@@ -16,6 +16,7 @@ void MincoPlannerNode::planGoal(
     const InitialKinematicState * initial_state, double position_tolerance,
     const GoalUuid & goal_uuid, bool preserve_active_reference) {
   const auto plan_wall_begin = std::chrono::steady_clock::now();
+  applyPendingDynamicParameters();
   rclcpp::Time plan_begin_time = now();
   bool keep_active_reference = false;
   // 无停车重规划时拷一份正在执行的已提交参考，用来取新参考的起点（附录 A.3）。

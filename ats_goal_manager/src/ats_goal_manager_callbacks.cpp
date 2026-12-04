@@ -30,6 +30,10 @@ void AtsGoalManagerNode::startGoal(const geometry_msgs::msg::PoseStamped &target
     candidate_reference_.reset();
     planner_ready_status_.reset();
     active_execution_command_.reset();
+    active_idle_spin_command_.reset();
+    idle_spin_active_ = false;
+    idle_spin_gimbal_request_sequence_.reset();
+    last_idle_spin_gimbal_request_time_.reset();
     pending_yaw_authority_request_.reset();
     terminal_converged_since_.reset();
     id = ++next_goal_id_;
@@ -473,6 +477,8 @@ void AtsGoalManagerNode::onCandidateReference(const nav_msgs::msg::Path::SharedP
 
 void AtsGoalManagerNode::onMapReady(const std_msgs::msg::Bool::SharedPtr message) {
   bool fail_active = false;
+  bool stop_idle_spin = false;
+  std::uint64_t stop_epoch = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     map_ready_signal_ = message->data;
@@ -481,16 +487,28 @@ void AtsGoalManagerNode::onMapReady(const std_msgs::msg::Bool::SharedPtr message
     map_ready_heartbeat_value_ = message->data;
     last_map_ready_signal_ = std::chrono::steady_clock::now();
     fail_active = !require_map_status_ && active_goal_ && !message->data;
+    if (!message->data && idle_spin_active_) {
+      active_idle_spin_command_.reset();
+      idle_spin_active_ = false;
+      fail_stop_ = true;
+      noteStopReason("idle_spin_map_not_ready");
+      stop_idle_spin = true;
+      stop_epoch = localization_epoch_.value_or(map_status_localization_epoch_);
+    }
   }
   if (fail_active) {
     finishActive(NavigateToPose::Result::RESULT_MAP_UNREADY,
                  "ROGMap adapter reported not-ready",
                  GoalLifecycleState::kFailed);
+  } else if (stop_idle_spin) {
+    publishEmergencyStop(true);
+    publishExecutionStop(0, stop_epoch, PlannerStatus::FAILURE_MAP_UNREADY, 0, 0);
   }
 }
 
 void AtsGoalManagerNode::onMapStatus(const PlanningMapStatus::SharedPtr message) {
   std::optional<std::uint64_t> suspend_goal_id;
+  bool stop_idle_spin = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     map_status_ready_ = message->ready;
@@ -507,6 +525,12 @@ void AtsGoalManagerNode::onMapStatus(const PlanningMapStatus::SharedPtr message)
     if (active_goal_ && current_epoch && !message->ready) {
       active_goal_->recovering = true;
       suspend_goal_id = active_goal_->id;
+    } else if (idle_spin_active_ && (!message->ready || !current_epoch)) {
+      active_idle_spin_command_.reset();
+      idle_spin_active_ = false;
+      fail_stop_ = true;
+      noteStopReason("idle_spin_map_status_not_ready");
+      stop_idle_spin = true;
     }
   }
   RCLCPP_INFO(
@@ -524,6 +548,11 @@ void AtsGoalManagerNode::onMapStatus(const PlanningMapStatus::SharedPtr message)
     suspendActiveGoal("map_status_not_ready", *suspend_goal_id);
     return;
   }
+  if (stop_idle_spin) {
+    publishEmergencyStop(true);
+    publishExecutionStop(0, message->localization_epoch, PlannerStatus::FAILURE_MAP_UNREADY, 0, 0);
+    return;
+  }
   // The adapter publishes the immutable snapshot and its heartbeat on two
   // DDS topics.  A candidate can arrive between them, so retry the exact
   // sequence gate once the status side of that pair is visible.
@@ -532,6 +561,7 @@ void AtsGoalManagerNode::onMapStatus(const PlanningMapStatus::SharedPtr message)
 
 void AtsGoalManagerNode::onPlanningSnapshot(const PlanningMapSnapshot::SharedPtr message) {
   std::optional<std::uint64_t> suspend_goal_id;
+  bool stop_idle_spin = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (localization_epoch_ && message->localization_epoch != *localization_epoch_) {
@@ -550,12 +580,23 @@ void AtsGoalManagerNode::onPlanningSnapshot(const PlanningMapSnapshot::SharedPtr
     {
       active_goal_->recovering = true;
       suspend_goal_id = active_goal_->id;
+    } else if (idle_spin_active_ && !idleSpinEnvironmentReadyLocked()) {
+      active_idle_spin_command_.reset();
+      idle_spin_active_ = false;
+      fail_stop_ = true;
+      noteStopReason("idle_spin_snapshot_unsafe");
+      stop_idle_spin = true;
     }
   }
   if (suspend_goal_id) {
     // Snapshot and map status are separate DDS topics.  An unavailable
     // snapshot must stop execution even if its status callback arrives next.
     suspendActiveGoal("planning_snapshot_unavailable", *suspend_goal_id);
+    return;
+  }
+  if (stop_idle_spin) {
+    publishEmergencyStop(true);
+    publishExecutionStop(0, message->localization_epoch, PlannerStatus::FAILURE_RUNTIME_UNSAFE, 0, 0);
     return;
   }
   // A candidate can legitimately arrive just before the same adapter
@@ -620,6 +661,14 @@ void AtsGoalManagerNode::onLocalizationStatus(const LocalizationStatus::SharedPt
       map_ready_signal_ = false;
       map_status_ready_ = false;
       stop_active = true;
+    } else if (idle_spin_active_ &&
+        (message->state != LocalizationStatus::STATE_TRACKING ||
+         !has_accepted_localization_ || epoch_changed)) {
+      active_idle_spin_command_.reset();
+      idle_spin_active_ = false;
+      fail_stop_ = true;
+      noteStopReason("idle_spin_localization_unhealthy");
+      stop_active = true;
     }
   }
   if (stop_active) {
@@ -631,6 +680,7 @@ void AtsGoalManagerNode::onLocalizationStatus(const LocalizationStatus::SharedPt
 
 void AtsGoalManagerNode::onGimbalYawStatus(const GimbalYawStatus::SharedPtr message) {
   bool stop_active = false;
+  std::uint64_t stop_epoch = 0;
   std::optional<std::uint64_t> recover_goal_id;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -650,10 +700,25 @@ void AtsGoalManagerNode::onGimbalYawStatus(const GimbalYawStatus::SharedPtr mess
         active_goal_->recovering = true;
         recover_goal_id = active_goal_->id;
       }
+    } else if (idle_spin_active_ && active_idle_spin_command_ &&
+        !gimbalStatusSatisfiesLocked(
+          active_idle_spin_command_->yaw_authority,
+          active_idle_spin_command_->requires_gimbal_lock,
+          active_idle_spin_command_->gimbal_feedback_sequence,
+          active_idle_spin_command_->gimbal_request_sequence)) {
+      active_idle_spin_command_.reset();
+      idle_spin_active_ = false;
+      fail_stop_ = true;
+      noteStopReason("idle_spin_gimbal_unsatisfied");
+      stop_active = true;
+      stop_epoch = localization_epoch_.value_or(map_status_localization_epoch_);
     }
   }
   if (stop_active) {
     publishEmergencyStop(true);
+    if (!recover_goal_id) {
+      publishExecutionStop(0, stop_epoch, PlannerStatus::FAILURE_NONE, 0, 0);
+    }
   }
   if (recover_goal_id) {
     // A lost yaw lease invalidates the tracker.  Re-enter planning so the

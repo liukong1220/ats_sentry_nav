@@ -70,6 +70,8 @@ AtsGoalManagerNode::AtsGoalManagerNode()
   tick_timer_ = create_wall_timer(
       std::chrono::duration<double>(std::max(0.005, tick_period_sec)),
       std::bind(&AtsGoalManagerNode::onTick, this));
+  param_callback_handle_ = add_on_set_parameters_callback(
+      std::bind(&AtsGoalManagerNode::onSetParameters, this, std::placeholders::_1));
 
   // 上电和任何无任务状态都保持急停，禁止 DDS late joiner 获得旧 reference
   // 后自行运动。
@@ -235,6 +237,72 @@ void AtsGoalManagerNode::loadParameters() {
   // 规划器的有界逃逸与 stall/replan 预算处理。
   ego_contact_max_depth_m_ = std::max(
     0.0, declare_parameter<double>("ego_contact_max_depth", 0.0));
+  idle_spin_enabled_ = declare_parameter<bool>("idle_spin_enabled", true);
+  idle_spin_rate_ = std::max(
+    0.0, declare_parameter<double>("idle_spin_rate", 3.0));
+  idle_spin_min_clearance_ = std::max(
+    0.0, declare_parameter<double>("idle_spin_min_clearance", 0.02));
+}
+
+rcl_interfaces::msg::SetParametersResult AtsGoalManagerNode::onSetParameters(
+    const std::vector<rclcpp::Parameter> & parameters) {
+  rcl_interfaces::msg::SetParametersResult result;
+  result.successful = true;
+  bool next_enabled = false;
+  double next_rate = 0.0;
+  double next_clearance = 0.0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    next_enabled = idle_spin_enabled_;
+    next_rate = idle_spin_rate_;
+    next_clearance = idle_spin_min_clearance_;
+  }
+  for (const auto & param : parameters) {
+    const auto & name = param.get_name();
+    if (name == "idle_spin_enabled") {
+      if (param.get_type() != rclcpp::ParameterType::PARAMETER_BOOL) {
+        result.successful = false;
+        result.reason = "idle_spin_enabled must be bool";
+        return result;
+      }
+      next_enabled = param.as_bool();
+    } else if (name == "idle_spin_rate") {
+      if (param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE &&
+          param.get_type() != rclcpp::ParameterType::PARAMETER_INTEGER) {
+        result.successful = false;
+        result.reason = "idle_spin_rate must be numeric [rad/s]";
+        return result;
+      }
+      const double value = param.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER
+        ? static_cast<double>(param.as_int()) : param.as_double();
+      if (!std::isfinite(value) || value < 0.0) {
+        result.successful = false;
+        result.reason = "idle_spin_rate must be finite and >= 0 [rad/s]";
+        return result;
+      }
+      next_rate = value;
+    } else if (name == "idle_spin_min_clearance") {
+      if (param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE &&
+          param.get_type() != rclcpp::ParameterType::PARAMETER_INTEGER) {
+        result.successful = false;
+        result.reason = "idle_spin_min_clearance must be numeric [m]";
+        return result;
+      }
+      const double value = param.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER
+        ? static_cast<double>(param.as_int()) : param.as_double();
+      if (!std::isfinite(value) || value < 0.0) {
+        result.successful = false;
+        result.reason = "idle_spin_min_clearance must be finite and >= 0 [m]";
+        return result;
+      }
+      next_clearance = value;
+    }
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  idle_spin_enabled_ = next_enabled;
+  idle_spin_rate_ = next_rate;
+  idle_spin_min_clearance_ = next_clearance;
+  return result;
 }
 
 rclcpp_action::GoalResponse

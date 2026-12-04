@@ -5,6 +5,7 @@ namespace ats_goal_manager {
 void AtsGoalManagerNode::finishActive(std::uint8_t result_code, const std::string &message,
                   GoalLifecycleState terminal_state) {
   std::optional<ActiveGoal> finished;
+  std::optional<ExecutionCommand> seamless_idle_spin;
   geometry_msgs::msg::PoseStamped final_pose;
   double distance = std::numeric_limits<double>::infinity();
   {
@@ -13,6 +14,12 @@ void AtsGoalManagerNode::finishActive(std::uint8_t result_code, const std::strin
       return;
     }
     finished = active_goal_;
+    std::optional<std::uint64_t> prev_spin_request_seq;
+    if (active_execution_command_ &&
+        active_execution_command_->yaw_authority == ExecutionCommand::YAW_AUTHORITY_SPIN &&
+        active_execution_command_->gimbal_request_sequence > 0U) {
+      prev_spin_request_seq = active_execution_command_->gimbal_request_sequence;
+    }
     if (has_current_pose_) {
       final_pose = current_pose_;
       distance = std::hypot(active_goal_->target.pose.position.x -
@@ -43,13 +50,44 @@ void AtsGoalManagerNode::finishActive(std::uint8_t result_code, const std::strin
     active_execution_command_.reset();
     pending_yaw_authority_request_.reset();
     terminal_converged_since_.reset();
-    fail_stop_ = true;
-    noteStopReason("finish_active");
+    if (terminal_state == GoalLifecycleState::kSucceeded) {
+      fault_or_cancel_latched_ = false;
+      if (prev_spin_request_seq &&
+          gimbalStatusSatisfiesLocked(
+            ExecutionCommand::YAW_AUTHORITY_SPIN, false, 0, *prev_spin_request_seq)) {
+        idle_spin_gimbal_request_sequence_ = *prev_spin_request_seq;
+      }
+      if (canAuthorizeIdleSpinLocked()) {
+        ExecutionCommand idle_cmd = buildIdleSpinCommandLocked();
+        active_idle_spin_command_ = idle_cmd;
+        idle_spin_active_ = true;
+        fail_stop_ = false;
+        seamless_idle_spin = std::move(idle_cmd);
+      } else {
+        active_idle_spin_command_.reset();
+        idle_spin_active_ = false;
+        fail_stop_ = true;
+        noteStopReason("finish_active");
+      }
+    } else {
+      fault_or_cancel_latched_ = true;
+      active_idle_spin_command_.reset();
+      idle_spin_active_ = false;
+      idle_spin_gimbal_request_sequence_.reset();
+      last_idle_spin_gimbal_request_time_.reset();
+      fail_stop_ = true;
+      noteStopReason("finish_active");
+    }
   }
-  publishEmergencyStop(true);
-  publishExecutionStop(
-    finished->id, finished->localization_epoch, PlannerStatus::FAILURE_NONE,
-    0, 0);
+  if (seamless_idle_spin) {
+    publishEmergencyStop(false);
+    publishExecutionCommand(*seamless_idle_spin);
+  } else {
+    publishEmergencyStop(true);
+    publishExecutionStop(
+      finished->id, finished->localization_epoch, PlannerStatus::FAILURE_NONE,
+      0, 0);
+  }
   RCLCPP_INFO(
     get_logger(),
     "TRACE action_result code=%u terminal_state=%s goal=%llu message=%s "
@@ -289,6 +327,135 @@ void AtsGoalManagerNode::requestYawAuthorityLocked(const PlannerStatus & status)
   request.require_gimbal_lock = status.requires_gimbal_lock;
   pending_yaw_authority_request_ = request;
   yaw_authority_request_pub_->publish(request);
+}
+
+bool AtsGoalManagerNode::idleSpinEnvironmentReadyLocked() const {
+  if (!idle_spin_enabled_ || !std::isfinite(idle_spin_rate_) ||
+      std::abs(idle_spin_rate_) <= 1e-3 || active_goal_ || fault_or_cancel_latched_) {
+    return false;
+  }
+  const auto state = lifecycle_.state();
+  if (state != GoalLifecycleState::kIdle && state != GoalLifecycleState::kSucceeded) {
+    return false;
+  }
+  if (!mapReadyLocked() || !localizationHealthyLocked()) {
+    return false;
+  }
+  if (require_localization_status_ &&
+      (localization_status_ != LocalizationStatus::STATE_TRACKING ||
+       !has_accepted_localization_)) {
+    return false;
+  }
+  const std::uint64_t expected_epoch =
+    localization_epoch_.value_or(map_status_localization_epoch_);
+  if (expected_epoch == 0U || !planning_snapshot_ ||
+      !planningSnapshotUsableLocked(
+        planning_snapshot_->publication_sequence, expected_epoch)) {
+    return false;
+  }
+  const geometry_msgs::msg::Pose * snapshot_pose = nullptr;
+  if (has_current_planning_pose_ &&
+      planning_snapshot_->header.frame_id == current_planning_pose_.header.frame_id) {
+    snapshot_pose = &current_planning_pose_.pose;
+  } else if (has_current_pose_ &&
+      planning_snapshot_->header.frame_id == current_pose_.header.frame_id) {
+    snapshot_pose = &current_pose_.pose;
+  }
+  if (snapshot_pose == nullptr) {
+    return false;
+  }
+  const double required_extra_clearance = idle_spin_active_
+    ? std::max(0.0, idle_spin_min_clearance_ - 0.015)
+    : idle_spin_min_clearance_;
+  const auto safety = checkPlanningSnapshotRotatingFootprint(
+    *planning_snapshot_, *snapshot_pose,
+    planning_snapshot_safety_params_, required_extra_clearance);
+  return safety.footprint_safe;
+}
+
+bool AtsGoalManagerNode::canAuthorizeIdleSpinLocked() const {
+  if (!idleSpinEnvironmentReadyLocked()) {
+    return false;
+  }
+  if (!require_gimbal_status_) {
+    return true;
+  }
+  if (idle_spin_gimbal_request_sequence_ && *idle_spin_gimbal_request_sequence_ > 0U &&
+      gimbalStatusSatisfiesLocked(
+        ExecutionCommand::YAW_AUTHORITY_SPIN, false, 0,
+        *idle_spin_gimbal_request_sequence_)) {
+    return true;
+  }
+  return gimbal_status_ && gimbal_status_->request_sequence > 0U &&
+    gimbalStatusSatisfiesLocked(
+      ExecutionCommand::YAW_AUTHORITY_SPIN, false, 0,
+      gimbal_status_->request_sequence);
+}
+
+void AtsGoalManagerNode::requestIdleSpinYawAuthorityLocked() {
+  if (!require_gimbal_status_) {
+    return;
+  }
+  const auto steady_now = std::chrono::steady_clock::now();
+  if (idle_spin_gimbal_request_sequence_ && last_idle_spin_gimbal_request_time_ &&
+      steady_now - *last_idle_spin_gimbal_request_time_ <
+        secondsToDuration(std::min(0.5, gimbal_status_timeout_sec_))) {
+    return;
+  }
+  YawAuthorityRequest request;
+  request.header.stamp = now();
+  request.header.frame_id = planning_frame_;
+  request.request_sequence = ++next_yaw_authority_request_sequence_;
+  request.goal_id = 0;
+  request.localization_epoch =
+    localization_epoch_.value_or(map_status_localization_epoch_);
+  request.map_generation = 0;
+  request.map_publication_sequence =
+    planning_snapshot_ ? planning_snapshot_->publication_sequence : map_status_publication_sequence_;
+  request.yaw_authority = ExecutionCommand::YAW_AUTHORITY_SPIN;
+  request.require_gimbal_lock = false;
+  idle_spin_gimbal_request_sequence_ = request.request_sequence;
+  last_idle_spin_gimbal_request_time_ = steady_now;
+  yaw_authority_request_pub_->publish(request);
+}
+
+ExecutionCommand AtsGoalManagerNode::buildIdleSpinCommandLocked() const {
+  ExecutionCommand command;
+  command.header.stamp = now();
+  command.header.frame_id = planning_frame_;
+  command.mode = ExecutionCommand::MODE_IDLE_SPIN;
+  command.idle_spin_rate = idle_spin_rate_;
+  command.goal_id = 0;
+  command.localization_epoch =
+    localization_epoch_.value_or(map_status_localization_epoch_);
+  command.map_generation = 0;
+  command.map_publication_sequence =
+    planning_snapshot_ ? planning_snapshot_->publication_sequence : map_status_publication_sequence_;
+  command.failure_reason = PlannerStatus::FAILURE_NONE;
+  command.yaw_authority = ExecutionCommand::YAW_AUTHORITY_SPIN;
+  command.requires_gimbal_lock = false;
+  command.gimbal_request_sequence =
+    (idle_spin_gimbal_request_sequence_ && *idle_spin_gimbal_request_sequence_ > 0U &&
+     (!gimbal_status_ || gimbal_status_->request_sequence == *idle_spin_gimbal_request_sequence_))
+      ? *idle_spin_gimbal_request_sequence_
+      : (gimbal_status_ ? gimbal_status_->request_sequence : 0U);
+  command.gimbal_feedback_sequence = gimbal_status_ ? gimbal_status_->sequence : 0U;
+  if (planning_snapshot_) {
+    command.validation_map_publication_sequence = planning_snapshot_->publication_sequence;
+    command.validation_map_source_generation = planning_snapshot_->source_generation;
+    command.validation_from_reference.header.stamp = command.header.stamp;
+    command.validation_from_reference.header.frame_id = planning_snapshot_->header.frame_id;
+    command.validation_from_reference.child_frame_id = planning_frame_;
+    command.validation_from_reference.transform.rotation.w = 1.0;
+    if (planning_snapshot_->header.frame_id != planning_frame_) {
+      try {
+        command.validation_from_reference = tf_buffer_->lookupTransform(
+          planning_snapshot_->header.frame_id, planning_frame_, tf2::TimePointZero);
+      } catch (const tf2::TransformException &) {
+      }
+    }
+  }
+  return command;
 }
 
 bool AtsGoalManagerNode::normalizePose(const geometry_msgs::msg::PoseStamped &input,

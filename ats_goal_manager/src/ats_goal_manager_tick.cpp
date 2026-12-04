@@ -161,10 +161,16 @@ void AtsGoalManagerNode::onTick() {
           active_goal_->requested_position_tolerance : goal_position_tolerance_;
         const bool on_partial_subgoal =
           active_execution_command_ && active_execution_command_->is_partial_subgoal;
+        // 开阔终目标保持小陀螺自旋（参考末端 |yaw_rate| > 0.25 rad/s）时，按 XY 与线速度收敛判定到达，
+        // 到达后无缝交接给 MODE_IDLE_SPIN；窄区/隧道/靠墙/探索子目标仍严格收敛目标 yaw 与角速度。
+        const bool open_spinning_terminal = active_execution_command_ &&
+          !on_partial_subgoal &&
+          !active_execution_command_->reference_yaw_rate.empty() &&
+          std::abs(active_execution_command_->reference_yaw_rate.back()) > 0.25;
         // 局部推进子目标只作为单次 NavigateToPose 内的滚动跳板；未规划到真实终点前绝不判 SUCCEEDED。
         const bool pose_converged = !on_partial_subgoal &&
           distance <= position_tolerance &&
-          yaw_error <= goal_yaw_tolerance_;
+          (open_spinning_terminal || yaw_error <= goal_yaw_tolerance_);
         bool velocity_converged = false;
         if (terminal_motion_.enabled()) {
           double window_linear = 0.0;
@@ -172,11 +178,12 @@ void AtsGoalManagerNode::onTick() {
           velocity_converged = has_current_velocity_ &&
             terminal_motion_.averageSpeed(window_linear, window_angular) &&
             window_linear <= terminal_linear_velocity_tolerance_ &&
-            window_angular <= terminal_angular_velocity_tolerance_;
+            (open_spinning_terminal || window_angular <= terminal_angular_velocity_tolerance_);
         } else {
           velocity_converged = has_current_velocity_ &&
             current_linear_velocity_ <= terminal_linear_velocity_tolerance_ &&
-            current_angular_velocity_ <= terminal_angular_velocity_tolerance_;
+            (open_spinning_terminal ||
+             current_angular_velocity_ <= terminal_angular_velocity_tolerance_);
         }
         if (pose_converged && velocity_converged) {
           if (!terminal_converged_since_) {
@@ -634,17 +641,49 @@ void AtsGoalManagerNode::onTick() {
   std::uint64_t stop_map_publication_sequence = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    stop = fail_stop_ || lifecycle_.emergencyStopRequired();
-    if (stop) {
-      noteStopReason(std::string("tick fail_stop=") + (fail_stop_ ? "1" : "0") +
-        " state=" + stateName(lifecycle_.state()));
-    }
-    if (!stop && active_execution_command_) {
-      execution_heartbeat = active_execution_command_;
-    } else if (active_goal_) {
-      stop_goal_id = active_goal_->id;
-      stop_localization_epoch = active_goal_->localization_epoch;
+    if (active_goal_) {
+      active_idle_spin_command_.reset();
+      idle_spin_active_ = false;
+      stop = fail_stop_ || lifecycle_.emergencyStopRequired();
+      if (stop) {
+        noteStopReason(std::string("tick fail_stop=") + (fail_stop_ ? "1" : "0") +
+          " state=" + stateName(lifecycle_.state()));
+      }
+      if (!stop && active_execution_command_) {
+        execution_heartbeat = active_execution_command_;
+      } else {
+        stop_goal_id = active_goal_->id;
+        stop_localization_epoch = active_goal_->localization_epoch;
+        stop_map_publication_sequence = map_status_publication_sequence_;
+      }
+    } else if (idleSpinEnvironmentReadyLocked()) {
+      if (canAuthorizeIdleSpinLocked()) {
+        active_idle_spin_command_ = buildIdleSpinCommandLocked();
+        idle_spin_active_ = true;
+        fail_stop_ = false;
+        stop = false;
+        execution_heartbeat = active_idle_spin_command_;
+      } else {
+        requestIdleSpinYawAuthorityLocked();
+        active_idle_spin_command_.reset();
+        idle_spin_active_ = false;
+        fail_stop_ = true;
+        stop = true;
+        stop_localization_epoch = localization_epoch_.value_or(map_status_localization_epoch_);
+        stop_map_publication_sequence = map_status_publication_sequence_;
+        noteStopReason("idle_spin_waiting_gimbal_ack");
+      }
+    } else {
+      if (idle_spin_active_) {
+        noteStopReason("idle_spin_environment_unavailable");
+      }
+      active_idle_spin_command_.reset();
+      idle_spin_active_ = false;
+      fail_stop_ = true;
+      stop = true;
+      stop_localization_epoch = localization_epoch_.value_or(map_status_localization_epoch_);
       stop_map_publication_sequence = map_status_publication_sequence_;
+      noteStopReason(std::string("tick fail_stop=1 state=") + stateName(lifecycle_.state()));
     }
   }
   const auto tick_now = std::chrono::steady_clock::now();
@@ -660,13 +699,14 @@ void AtsGoalManagerNode::onTick() {
   if (publish_heartbeat) {
     last_heartbeat_publish_time_ = tick_now;
     if (execution_heartbeat) {
+      publishEmergencyStop(false);
       publishExecutionCommand(*execution_heartbeat);
     } else {
+      publishEmergencyStop(true);
       publishExecutionStop(
         stop_goal_id, stop_localization_epoch, PlannerStatus::FAILURE_NONE,
         stop_map_generation, stop_map_publication_sequence);
     }
-    publishEmergencyStop(stop);
   }
 }
 

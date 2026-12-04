@@ -166,6 +166,88 @@ inline PlanningSnapshotSafetyResult checkPlanningSnapshotFootprint(
   return result;
 }
 
+// 360° 原地自旋（MODE_IDLE_SPIN）足迹门禁：以矩形足迹外接圆半径加额外净空
+// R_req = hypot(L/2 + margin, W/2 + margin) + extra_clearance_m 为半径，校验圆内所有
+// 栅格均落在地图内且已知空闲（未知 -1 与占据均拒绝），同时中心 ESDF 距离 >= R_req。
+inline PlanningSnapshotSafetyResult checkPlanningSnapshotRotatingFootprint(
+  const ats_navigation_interfaces::msg::PlanningMapSnapshot & snapshot,
+  const geometry_msgs::msg::Pose & pose,
+  const PlanningSnapshotSafetyParams & params,
+  double extra_clearance_m = 0.08)
+{
+  PlanningSnapshotSafetyResult result;
+  result.valid_snapshot = validPlanningSnapshot(snapshot);
+  if (!result.valid_snapshot || !std::isfinite(pose.position.x) ||
+    !std::isfinite(pose.position.y) || !std::isfinite(extra_clearance_m) ||
+    extra_clearance_m < 0.0)
+  {
+    return result;
+  }
+  int center_x = 0;
+  int center_y = 0;
+  result.inside_map = worldToSnapshotCell(
+    snapshot, pose.position.x, pose.position.y, center_x, center_y);
+  result.robot_cell_free = result.inside_map && snapshotCellFree(snapshot, center_x, center_y);
+  if (!result.robot_cell_free) {
+    return result;
+  }
+  const double half_length = 0.5 * std::max(0.0, params.footprint_length) +
+    std::max(0.0, params.footprint_safety_margin);
+  const double half_width = 0.5 * std::max(0.0, params.footprint_width) +
+    std::max(0.0, params.footprint_safety_margin);
+  const double required_radius = std::hypot(half_length, half_width) + extra_clearance_m;
+  const std::size_t center_idx =
+    static_cast<std::size_t>(center_y) * snapshot.info.width +
+    static_cast<std::size_t>(center_x);
+  if (center_idx >= snapshot.signed_distance_m.size() ||
+    !std::isfinite(snapshot.signed_distance_m[center_idx]) ||
+    static_cast<double>(snapshot.signed_distance_m[center_idx]) < required_radius)
+  {
+    return result;
+  }
+  const double res = static_cast<double>(snapshot.info.resolution);
+  const auto & origin = snapshot.info.origin;
+  const double oyaw = std::atan2(
+    2.0 * (origin.orientation.w * origin.orientation.z +
+      origin.orientation.x * origin.orientation.y),
+    1.0 - 2.0 * (origin.orientation.y * origin.orientation.y +
+      origin.orientation.z * origin.orientation.z));
+  const double co = std::cos(oyaw);
+  const double so = std::sin(oyaw);
+  const double dx = pose.position.x - origin.position.x;
+  const double dy = pose.position.y - origin.position.y;
+  const double cx = (co * dx + so * dy) / res;
+  const double cy = (-so * dx + co * dy) / res;
+  // required_radius 已含 footprint_safety_margin 与 extra_clearance_m，且 center_esdf 已以格心校验；
+  // 栅格圆盘按 required_radius 采样，避免再额外叠加半格造成 25 mm 双重膨胀。
+  const double r_cells = required_radius / res;
+  if (cx - r_cells < 0.0 || cy - r_cells < 0.0 ||
+    cx + r_cells >= static_cast<double>(snapshot.info.width) ||
+    cy + r_cells >= static_cast<double>(snapshot.info.height))
+  {
+    return result;
+  }
+  const int min_ix = static_cast<int>(std::floor(cx - r_cells));
+  const int max_ix = static_cast<int>(std::floor(cx + r_cells));
+  const int min_iy = static_cast<int>(std::floor(cy - r_cells));
+  const int max_iy = static_cast<int>(std::floor(cy + r_cells));
+  const double r_sq = r_cells * r_cells;
+  for (int iy = min_iy; iy <= max_iy; ++iy) {
+    const double cell_dy = static_cast<double>(iy) + 0.5 - cy;
+    for (int ix = min_ix; ix <= max_ix; ++ix) {
+      const double cell_dx = static_cast<double>(ix) + 0.5 - cx;
+      if (cell_dx * cell_dx + cell_dy * cell_dy > r_sq) {
+        continue;
+      }
+      if (!snapshotCellFree(snapshot, ix, iy)) {
+        return result;
+      }
+    }
+  }
+  result.footprint_safe = true;
+  return result;
+}
+
 // Commit-time revalidation on a newer immutable map. Check the whole rectangle
 // against every overlapping cell, then interpolate sparse path samples so a
 // new obstacle between candidate poses cannot escape the check. Unknown and

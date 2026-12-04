@@ -38,6 +38,7 @@
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
+#include "rcl_interfaces/msg/set_parameters_result.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "std_msgs/msg/bool.hpp"
@@ -255,6 +256,12 @@ private:
       std::uint64_t minimum_feedback_sequence,
       std::uint64_t required_request_sequence = 0) const;
   void requestYawAuthorityLocked(const PlannerStatus & status);
+  bool idleSpinEnvironmentReadyLocked() const;
+  bool canAuthorizeIdleSpinLocked() const;
+  void requestIdleSpinYawAuthorityLocked();
+  ExecutionCommand buildIdleSpinCommandLocked() const;
+  rcl_interfaces::msg::SetParametersResult onSetParameters(
+      const std::vector<rclcpp::Parameter> & parameters);
   bool normalizePose(const geometry_msgs::msg::PoseStamped &input,
                      const std::string &target_frame,
                      geometry_msgs::msg::PoseStamped &output,
@@ -331,6 +338,9 @@ private:
   double rolling_replan_hz_{10.0};
   double rolling_replan_advance_m_{2.0};
   double rolling_replan_stop_distance_m_{1.5};
+  bool idle_spin_enabled_{true};
+  double idle_spin_rate_{3.0};
+  double idle_spin_min_clearance_{0.08};
 
   std::mutex mutex_;
   std::mutex emergency_stop_log_mutex_;
@@ -340,6 +350,11 @@ private:
   std::optional<nav_msgs::msg::Path> candidate_reference_;
   std::optional<PlannerStatus> planner_ready_status_;
   std::optional<ExecutionCommand> active_execution_command_;
+  std::optional<ExecutionCommand> active_idle_spin_command_;
+  std::optional<std::uint64_t> idle_spin_gimbal_request_sequence_;
+  std::optional<std::chrono::steady_clock::time_point> last_idle_spin_gimbal_request_time_;
+  bool fault_or_cancel_latched_{false};
+  bool idle_spin_active_{false};
   std::optional<YawAuthorityRequest> pending_yaw_authority_request_;
   std::optional<GimbalYawStatus> gimbal_status_;
   bool map_ready_signal_{false};
@@ -403,6 +418,7 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp_action::Server<NavigateToPose>::SharedPtr action_server_;
   rclcpp::TimerBase::SharedPtr tick_timer_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_callback_handle_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
 };
