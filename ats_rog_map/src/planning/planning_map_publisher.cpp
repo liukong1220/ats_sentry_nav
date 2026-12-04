@@ -303,6 +303,35 @@ void PlanningMapPublisher::onLocalizationStatus(
   localization_epoch_ = message->epoch;
   localization_state_ = message->state;
   last_localization_status_signal_ = std::chrono::steady_clock::now();
+  if (epoch_changed || odom_changed) {
+    initial_map_from_odom_z_.reset();
+    current_map_from_odom_z_.reset();
+    current_map_from_odom_r20_ = 0.0;
+    current_map_from_odom_r21_ = 0.0;
+    current_map_from_odom_r22_ = 1.0;
+  }
+  if (message->map_to_odom_valid &&
+    std::isfinite(message->map_to_odom.transform.translation.z))
+  {
+    const double z = message->map_to_odom.transform.translation.z;
+    const auto & qmsg = message->map_to_odom.transform.rotation;
+    const double qnorm = std::sqrt(
+      qmsg.x * qmsg.x + qmsg.y * qmsg.y + qmsg.z * qmsg.z + qmsg.w * qmsg.w);
+    if (std::isfinite(qnorm) && qnorm > 1e-6) {
+      const double qx = qmsg.x / qnorm;
+      const double qy = qmsg.y / qnorm;
+      const double qz = qmsg.z / qnorm;
+      const double qw = qmsg.w / qnorm;
+      // Row 2 of R_{map<-odom} maps odom (x, y, z) into map z.
+      current_map_from_odom_r20_ = 2.0 * (qx * qz - qw * qy);
+      current_map_from_odom_r21_ = 2.0 * (qy * qz + qw * qx);
+      current_map_from_odom_r22_ = 1.0 - 2.0 * (qx * qx + qy * qy);
+    }
+    if (!initial_map_from_odom_z_) {
+      initial_map_from_odom_z_ = z;
+    }
+    current_map_from_odom_z_ = z;
+  }
   if (!require_localization_status_ && !mapping_mode_ && !require_odom_identity_) {
     return;
   }
@@ -413,6 +442,20 @@ void PlanningMapPublisher::requestProjection()
   ProjectionJob job;
   job.request.min_height = static_cast<float>(projection_min_height_);
   job.request.max_height = static_cast<float>(projection_max_height_);
+  if (!mapping_mode_ && !use_odom_layer_ &&
+    initial_map_from_odom_z_.has_value() && current_map_from_odom_z_.has_value() &&
+    current_map_from_odom_r22_ > 0.5)
+  {
+    // Stage A projects 3D ROGMap in odom frame over [projection_min_height_, projection_max_height_].
+    // Compensate full 3D map->odom (z, roll, pitch) drift per-cell so a 0.2 deg tilt over 16 m
+    // (~6-8 cm lever arm) never lifts overhead bridges/tunnels into the fixed slice on long runs.
+    job.request.use_map_plane_height = true;
+    job.request.map_plane_z_offset =
+      static_cast<float>(*initial_map_from_odom_z_ - *current_map_from_odom_z_);
+    job.request.map_plane_r20 = static_cast<float>(current_map_from_odom_r20_);
+    job.request.map_plane_r21 = static_cast<float>(current_map_from_odom_r21_);
+    job.request.map_plane_r22 = static_cast<float>(current_map_from_odom_r22_);
+  }
   job.request.resolution = static_cast<float>(planning_resolution_);
   job.request.use_odom_layer = use_odom_layer_;
   if (mapping_mode_ || require_odom_identity_) {

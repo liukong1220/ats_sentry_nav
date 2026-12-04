@@ -221,7 +221,23 @@ OdomLayerFrameStats integrateOdomLayerFrame(
   for (const auto & k : ray_candidates) {cloud_mask.addCandidate(k);}
   const auto prepared = std::chrono::steady_clock::now();
   if (sensor_valid) {
+    // Ray clearing only needs to traverse within active local sensing/clearing range (<= 10 m,
+    // covering the entire 12x12 m local planning window + generous margin); distant endpoints
+    // beyond 10 m are still observed into the global map below without wasting 400+ ray steps.
+    constexpr double kMaxRayClearRangeM = 10.0;
     for (const auto & p : mask.uniqueEndpoints()) {
+      Point ray_end = p;
+      const double rdx = p[0] - sensor[0];
+      const double rdy = p[1] - sensor[1];
+      const double rdz = p[2] - sensor[2];
+      const double rdist = std::sqrt(rdx * rdx + rdy * rdy + rdz * rdz);
+      if (rdist > kMaxRayClearRangeM) {
+        const double scale = kMaxRayClearRangeM / rdist;
+        ray_end = Point{
+          sensor[0] + rdx * scale,
+          sensor[1] + rdy * scale,
+          sensor[2] + rdz * scale};
+      }
       const auto clear_cloud = [&](const Key & k) {
           if (!has_cloud_candidates || !cloud_mask.candidate(k)) {return;}
           const Point center{(k[0] + 0.5) * c.cloud_resolution,
@@ -237,7 +253,7 @@ OdomLayerFrameStats integrateOdomLayerFrame(
         if (!layer.validCell(x, y)) {return;}
         if (has_cloud_candidates && r == c.cloud_resolution) {clear_cloud(k);}
         const auto i = layer.index(x, y);
-         if (!(flags[i] & 16U)) {
+        if (!(flags[i] & 16U)) {
           if (!(flags[i] & 1U)) {
             mark_dirty(i);
             flags[i] |= 1U;
@@ -249,7 +265,16 @@ OdomLayerFrameStats integrateOdomLayerFrame(
           {
             columns.observeRayCell(x, y);
             flags[i] |= 16U;
-            touch(i);
+            const auto * lc = layer.cell(x, y);
+            const bool stable_free = lc != nullptr &&
+              (lc->state == OdomCellState::kTunnelFree ||
+               (lc->state == OdomCellState::kFree && !columns.hasOverhead(x, y)));
+            if (!stable_free) {
+              touch(i);
+            } else {
+              stats.ray_cleared_cells += layer.observeFree(x, y, stamp, frame_dt) ? 1U : 0U;
+              ++stats.non_obstacle;
+            }
           }
         }
         if (!mask.canClear(k)) {return;}
@@ -274,11 +299,11 @@ OdomLayerFrameStats integrateOdomLayerFrame(
            }
          }
         };
-      ray(sensor, p, r, clear_column);
+      ray(sensor, ray_end, r, clear_column);
       if (has_cloud_candidates && r != c.cloud_resolution) {
         // Different voxel resolutions require their own boundary traversal;
         // a fine voxel centre can lie in a different coarse voxel than the ray.
-        ray(sensor, p, c.cloud_resolution, [&](const Key & k, const Point &) {clear_cloud(k);});
+        ray(sensor, ray_end, c.cloud_resolution, [&](const Key & k, const Point &) {clear_cloud(k);});
       }
     }
   }

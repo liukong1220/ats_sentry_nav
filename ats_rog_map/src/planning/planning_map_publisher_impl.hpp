@@ -166,6 +166,11 @@ private:
   bool has_localization_status_{false};
   std::optional<std::chrono::steady_clock::time_point>
       last_localization_status_signal_;
+  std::optional<double> initial_map_from_odom_z_;
+  std::optional<double> current_map_from_odom_z_;
+  double current_map_from_odom_r20_{0.0};
+  double current_map_from_odom_r21_{0.0};
+  double current_map_from_odom_r22_{1.0};
   std::chrono::steady_clock::time_point active_request_sent_time_{};
 
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr static_map_sub_;

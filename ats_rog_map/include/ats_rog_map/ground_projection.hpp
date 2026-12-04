@@ -26,6 +26,14 @@ struct GroundProjectionRequest
   // Zero disables identity checking. Mapping callers set both.
   std::uint64_t expected_odom_instance_id{0};
   std::uint64_t expected_odom_epoch{0};
+  // Optional Stage A odom-frame projection plane compensation for map->odom (z, roll, pitch) drift:
+  // keeps the projection slice anchored to physical map elevation across the whole arena:
+  //   z_odom(x, y) = (h + map_plane_z_offset - map_plane_r20 * x - map_plane_r21 * y) / map_plane_r22
+  bool use_map_plane_height{false};
+  float map_plane_z_offset{0.0F};
+  float map_plane_r20{0.0F};
+  float map_plane_r21{0.0F};
+  float map_plane_r22{1.0F};
 };
 
 /// One immutable ground projection. Field names match the former

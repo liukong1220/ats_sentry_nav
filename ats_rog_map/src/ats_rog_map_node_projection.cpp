@@ -668,6 +668,22 @@ void AtsRogMapNode::getGroundProjection(const GroundProjectionRequest & request_
       bool known_free = false;
       double cell_z_min = z_min;
       double cell_z_max = z_max;
+      if (request->use_map_plane_height && request->map_plane_r22 > 0.5F) {
+        const double inv_r22 = 1.0 / static_cast<double>(request->map_plane_r22);
+        const double plane_shift = std::clamp(
+          (static_cast<double>(request->map_plane_z_offset) -
+          static_cast<double>(request->map_plane_r20) * static_cast<double>(x) -
+          static_cast<double>(request->map_plane_r21) * static_cast<double>(y)) * inv_r22,
+          -0.5, 0.5);
+        cell_z_min = std::max(
+          static_cast<double>(box_min.z()),
+          static_cast<double>(std::min(request->min_height, request->max_height)) * inv_r22 +
+          plane_shift);
+        cell_z_max = std::min(
+          static_cast<double>(box_max.z()),
+          static_cast<double>(std::max(request->min_height, request->max_height)) * inv_r22 +
+          plane_shift);
+      }
       const double x0 = grid.info.origin.position.x + mx * resolution;
       const double y0 = grid.info.origin.position.y + my * resolution;
       if (export_tunnel_free &&
@@ -698,6 +714,22 @@ void AtsRogMapNode::getGroundProjection(const GroundProjectionRequest & request_
             known_free = true;
           }
         }
+      } else if (export_tunnel_free && response->tunnel_free_grid.data[index] > 0) {
+        // Confirmed kTunnelFree columns have verified ground, >= robot_height + top_margin
+        // overhead clearance, and zero body-band obstacles in GroundColumnGrid. Never lower
+        // Stage A's cell_z_min into the floor/ramp band; only clamp cell_z_max below the
+        // measured tunnel ceiling so overhead slabs cannot block confirmed tunnel passages
+        // (any real under-tunnel obstacle immediately revokes kTunnelFree in OdomLayerStore).
+        const int gx = static_cast<int>(std::floor((x - layer_config.origin_x) /
+          layer_config.resolution));
+        const int gy = static_cast<int>(std::floor((y - layer_config.origin_y) /
+          layer_config.resolution));
+        if (const auto headroom = ground_columns_->ceilingHeadroom(gx, gy)) {
+          const double ceiling_voxel_bottom =
+            std::floor(headroom->ceiling_low / z_step) * z_step - 1e-4;
+          cell_z_max = std::min(cell_z_max, ceiling_voxel_bottom);
+        }
+        known_free = true;
       }
       if (!occupied) {
         for (double z = cell_z_min + 0.5 * z_step; z <= cell_z_max + 1e-6; z += z_step) {
