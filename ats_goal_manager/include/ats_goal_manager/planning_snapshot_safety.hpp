@@ -430,6 +430,278 @@ inline double planningSnapshotContactDepth(
   return high;
 }
 
+struct PlanningSnapshotEscapeParams
+{
+  bool enabled{false};
+  double max_head_offset_m{0.10};
+  double max_prefix_length_m{0.40};
+  double monotone_max_prefix_length_m{0.80};
+  double max_prefix_yaw_sweep_rad{M_PI_2};
+  double shallow_max_depth_m{0.05};
+  double monotone_max_depth_m{0.30};
+  double monotone_depth_step_m{0.025};
+};
+
+// Independent escape-prefix verifier on the Goal Manager's own immutable
+// PlanningMapSnapshot. Admits a reference with start-contact collisions ONLY
+// when: (1) pose 0 has a free robot center cell, (2) collisions are confined
+// to a bounded head prefix [0, prefix_end) followed by a strictly collision-free
+// full-footprint tail [prefix_end, end], (3) prefix translation/yaw sweep are
+// bounded, and (4) every pose & interpolated segment in [0, prefix_end] either
+// stays within shallow_max_depth_m or has strictly non-increasing contact depth
+// down to 0 at prefix_end. Never admits collisions starting after max_head_offset_m
+// or reaching the goal/tail.
+inline bool planningSnapshotReferenceEscapeSafe(
+  const ats_navigation_interfaces::msg::PlanningMapSnapshot & snapshot,
+  const nav_msgs::msg::Path & path,
+  const PlanningSnapshotSafetyParams & params,
+  const PlanningSnapshotEscapeParams & escape_params,
+  std::size_t * out_prefix_end = nullptr,
+  double * out_prefix_length_m = nullptr)
+{
+  if (out_prefix_end) {
+    *out_prefix_end = 0U;
+  }
+  if (out_prefix_length_m) {
+    *out_prefix_length_m = 0.0;
+  }
+  if (!escape_params.enabled || !validPlanningSnapshot(snapshot) || path.poses.size() < 2U ||
+    path.header.frame_id != snapshot.header.frame_id ||
+    !std::isfinite(params.footprint_length) || !std::isfinite(params.footprint_width) ||
+    !std::isfinite(params.footprint_safety_margin) || params.footprint_length <= 0.0 ||
+    params.footprint_width <= 0.0 || params.footprint_safety_margin < 0.0)
+  {
+    return false;
+  }
+  const auto yawOf = [](const auto & q) {
+      return std::atan2(2.0 * (q.w * q.z + q.x * q.y),
+               1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+    };
+  const double resolution = snapshot.info.resolution;
+  const auto & origin = snapshot.info.origin;
+  const double origin_yaw = yawOf(origin.orientation);
+  const double co = std::cos(origin_yaw);
+  const double so = std::sin(origin_yaw);
+
+  const auto freeRectWithShrink = [&](double x, double y, double yaw, double shrink_m) {
+      const double L = params.footprint_length - 2.0 * shrink_m;
+      const double W = params.footprint_width - 2.0 * shrink_m;
+      if (L <= 0.0 || W <= 0.0) {
+        return false;
+      }
+      const double half_x = (0.5 * L + params.footprint_safety_margin) / resolution;
+      const double half_y = (0.5 * W + params.footprint_safety_margin) / resolution;
+      const double dx = x - origin.position.x;
+      const double dy = y - origin.position.y;
+      const double cx = (co * dx + so * dy) / resolution;
+      const double cy = (-so * dx + co * dy) / resolution;
+      const double c = std::cos(yaw - origin_yaw);
+      const double s = std::sin(yaw - origin_yaw);
+      const double ac = std::abs(c);
+      const double as = std::abs(s);
+      const double extent_x = ac * half_x + as * half_y;
+      const double extent_y = as * half_x + ac * half_y;
+      if (cx - extent_x < 0.0 || cy - extent_y < 0.0 ||
+        cx + extent_x >= snapshot.info.width || cy + extent_y >= snapshot.info.height)
+      {
+        return false;
+      }
+      for (int iy = static_cast<int>(std::floor(cy - extent_y));
+        iy <= static_cast<int>(std::floor(cy + extent_y)); ++iy)
+      {
+        for (int ix = static_cast<int>(std::floor(cx - extent_x));
+          ix <= static_cast<int>(std::floor(cx + extent_x)); ++ix)
+        {
+          const double cell_dx = ix + 0.5 - cx;
+          const double cell_dy = iy + 0.5 - cy;
+          if (std::abs(c * cell_dx + s * cell_dy) > half_x + 0.5 * (ac + as) ||
+            std::abs(-s * cell_dx + c * cell_dy) > half_y + 0.5 * (ac + as))
+          {
+            continue;
+          }
+          if (!snapshotCellFree(snapshot, ix, iy)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+
+  const double full_half_x = (0.5 * params.footprint_length + params.footprint_safety_margin) /
+    resolution;
+  const double full_half_y = (0.5 * params.footprint_width + params.footprint_safety_margin) /
+    resolution;
+  const double full_diag = resolution * std::hypot(full_half_x, full_half_y);
+  const auto segmentFreeWithShrink = [&](std::size_t idx0, double shrink_m) {
+      const auto & p0 = path.poses[idx0].pose;
+      const auto & p1 = path.poses[idx0 + 1U].pose;
+      const double yaw0 = yawOf(p0.orientation);
+      const double yaw1 = yawOf(p1.orientation);
+      const double dyaw = std::atan2(std::sin(yaw1 - yaw0), std::cos(yaw1 - yaw0));
+      const double travel = std::hypot(p1.position.x - p0.position.x, p1.position.y - p0.position.y) +
+        full_diag * std::abs(dyaw);
+      const double intervals = std::ceil(travel / (0.5 * resolution));
+      if (!std::isfinite(intervals) || intervals > 1000000.0) {
+        return false;
+      }
+      const int steps = std::max(1, static_cast<int>(intervals));
+      for (int k = 1; k < steps; ++k) {
+        const double t = static_cast<double>(k) / steps;
+        if (!freeRectWithShrink(
+            p0.position.x + t * (p1.position.x - p0.position.x),
+            p0.position.y + t * (p1.position.y - p0.position.y),
+            yaw0 + t * dyaw, shrink_m))
+        {
+          return false;
+        }
+      }
+      return true;
+    };
+
+  std::vector<double> yaws(path.poses.size(), 0.0);
+  for (std::size_t i = 0; i < path.poses.size(); ++i) {
+    const auto & stamped = path.poses[i];
+    const auto & p = stamped.pose;
+    const auto & q = p.orientation;
+    const double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if ((!stamped.header.frame_id.empty() && stamped.header.frame_id != path.header.frame_id) ||
+      !std::isfinite(p.position.x) || !std::isfinite(p.position.y) ||
+      !std::isfinite(norm) || std::abs(norm - 1.0) > 1e-3)
+    {
+      return false;
+    }
+    yaws[i] = yawOf(q);
+  }
+  int start_ix = 0;
+  int start_iy = 0;
+  if (!worldToSnapshotCell(
+      snapshot, path.poses.front().pose.position.x, path.poses.front().pose.position.y,
+      start_ix, start_iy) || !snapshotCellFree(snapshot, start_ix, start_iy))
+  {
+    return false;
+  }
+
+  bool has_conflict = false;
+  std::size_t first_conflict = 0U;
+  std::size_t last_conflict = 0U;
+  for (std::size_t i = 0; i < path.poses.size(); ++i) {
+    const bool pose_ok = freeRectWithShrink(
+      path.poses[i].pose.position.x, path.poses[i].pose.position.y, yaws[i], 0.0);
+    const bool seg_ok = (i + 1U >= path.poses.size()) ? true : segmentFreeWithShrink(i, 0.0);
+    if (!pose_ok || !seg_ok) {
+      if (!has_conflict) {
+        first_conflict = i;
+        has_conflict = true;
+      }
+      last_conflict = i;
+    }
+  }
+  if (!has_conflict) {
+    return true;
+  }
+  const std::size_t prefix_end = last_conflict + 1U;
+  if (prefix_end >= path.poses.size()) {
+    return false;
+  }
+  double head_offset_m = 0.0;
+  double prefix_length_m = 0.0;
+  double yaw_sweep_rad = 0.0;
+  for (std::size_t i = 1U; i <= prefix_end; ++i) {
+    const double seg_len = std::hypot(
+      path.poses[i].pose.position.x - path.poses[i - 1U].pose.position.x,
+      path.poses[i].pose.position.y - path.poses[i - 1U].pose.position.y);
+    prefix_length_m += seg_len;
+    if (i <= first_conflict) {
+      head_offset_m += seg_len;
+    }
+    yaw_sweep_rad += std::abs(std::remainder(yaws[i] - yaws[i - 1U], 2.0 * M_PI));
+  }
+  if (head_offset_m > escape_params.max_head_offset_m ||
+    yaw_sweep_rad > escape_params.max_prefix_yaw_sweep_rad)
+  {
+    return false;
+  }
+  if (out_prefix_end) {
+    *out_prefix_end = prefix_end;
+  }
+  if (out_prefix_length_m) {
+    *out_prefix_length_m = prefix_length_m;
+  }
+
+  // Path A: shallow grazing contact within shallow_max_depth_m across [0, prefix_end].
+  if (escape_params.shallow_max_depth_m > 0.0 &&
+    prefix_length_m <= escape_params.max_prefix_length_m)
+  {
+    bool shallow_ok = true;
+    for (std::size_t i = 0; i <= prefix_end; ++i) {
+      if (!freeRectWithShrink(
+          path.poses[i].pose.position.x, path.poses[i].pose.position.y,
+          yaws[i], escape_params.shallow_max_depth_m))
+      {
+        shallow_ok = false;
+        break;
+      }
+      if (i < prefix_end && !segmentFreeWithShrink(i, escape_params.shallow_max_depth_m)) {
+        shallow_ok = false;
+        break;
+      }
+    }
+    if (shallow_ok) {
+      return true;
+    }
+  }
+
+  // Path B: strictly non-increasing contact depth down to 0 at prefix_end.
+  const double mono_len = escape_params.monotone_max_prefix_length_m > 0.0 ?
+    escape_params.monotone_max_prefix_length_m : escape_params.max_prefix_length_m;
+  if (!(escape_params.monotone_max_depth_m > 0.0) || prefix_length_m > mono_len) {
+    return false;
+  }
+  const double step = std::max(1e-3, escape_params.monotone_depth_step_m);
+  const double depth_cap = std::min(
+    escape_params.monotone_max_depth_m,
+    0.5 * std::min(params.footprint_length, params.footprint_width) - 0.01);
+  const int max_buckets = static_cast<int>(std::floor(depth_cap / step + 1e-9));
+  if (max_buckets < 1) {
+    return false;
+  }
+  std::vector<int> buckets(prefix_end + 1U, max_buckets + 1);
+  for (std::size_t i = 0; i <= prefix_end; ++i) {
+    const double px = path.poses[i].pose.position.x;
+    const double py = path.poses[i].pose.position.y;
+    const double pyaw = yaws[i];
+    if (freeRectWithShrink(px, py, pyaw, 0.0)) {
+      buckets[i] = 0;
+    } else if (!freeRectWithShrink(px, py, pyaw, step * max_buckets)) {
+      return false;
+    } else {
+      int lo = 0;
+      int hi = max_buckets;
+      while (hi - lo > 1) {
+        const int mid = (lo + hi) / 2;
+        if (freeRectWithShrink(px, py, pyaw, step * mid)) {
+          hi = mid;
+        } else {
+          lo = mid;
+        }
+      }
+      buckets[i] = hi;
+    }
+    if (i > 0U && buckets[i] > buckets[i - 1U]) {
+      return false;
+    }
+  }
+  if (buckets.back() != 0) {
+    return false;
+  }
+  for (std::size_t i = 0; i < prefix_end; ++i) {
+    if (!segmentFreeWithShrink(i, step * buckets[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace ats_goal_manager
 
 #endif  // ATS_GOAL_MANAGER__PLANNING_SNAPSHOT_SAFETY_HPP_

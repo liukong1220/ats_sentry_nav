@@ -189,9 +189,15 @@ bool AtsGoalManagerNode::planningSnapshotUsableLocked(
 bool AtsGoalManagerNode::candidateReferenceMapUsableLocked(
     geometry_msgs::msg::TransformStamped * used_transform) const {
   if (!planner_ready_status_ || !candidate_reference_ ||
-    planner_ready_status_->gate_collision_count != 0U ||
     planner_ready_status_->map_publication_sequence == 0U ||
     planner_ready_status_->map_publication_sequence > map_status_publication_sequence_)
+  {
+    return false;
+  }
+  const bool planner_escape_candidate = planner_ready_status_->gate_collision_count != 0U;
+  if (planner_escape_candidate &&
+    (!ego_blocked_escape_enabled_ || !require_planning_snapshot_ ||
+     planner_ready_status_->yaw_authority == PlannerStatus::YAW_AUTHORITY_SPIN))
   {
     return false;
   }
@@ -203,7 +209,7 @@ bool AtsGoalManagerNode::candidateReferenceMapUsableLocked(
     return false;
   }
   // Identity is not a safety certificate, including for an equal publication:
-  // experimental MINCO contact-escape candidates may contain collisions. The
+  // MINCO contact-escape candidates may contain start-prefix collisions. The
   // execution authority always checks the complete reference independently.
   nav_msgs::msg::Path validation_path = *candidate_reference_;
   const std::string & frame = planning_snapshot_->header.frame_id;
@@ -243,8 +249,29 @@ bool AtsGoalManagerNode::candidateReferenceMapUsableLocked(
       return false;
     }
   }
-  const bool safe = planningSnapshotReferenceSafe(
+  bool safe = planningSnapshotReferenceSafe(
     *planning_snapshot_, validation_path, planning_snapshot_safety_params_);
+  if (!safe && ego_blocked_escape_enabled_ &&
+    planner_ready_status_->yaw_authority != PlannerStatus::YAW_AUTHORITY_SPIN)
+  {
+    PlanningSnapshotEscapeParams escape_params;
+    escape_params.enabled = true;
+    escape_params.shallow_max_depth_m = ego_contact_max_depth_m_;
+    escape_params.monotone_max_depth_m = std::max(0.30, ego_contact_max_depth_m_);
+    std::size_t escape_prefix_end = 0U;
+    double escape_prefix_length_m = 0.0;
+    safe = planningSnapshotReferenceEscapeSafe(
+      *planning_snapshot_, validation_path, planning_snapshot_safety_params_,
+      escape_params, &escape_prefix_end, &escape_prefix_length_m);
+    if (safe) {
+      RCLCPP_WARN(
+        get_logger(),
+        "【脱困独立复核通过】goal=%llu gate_collisions=%u prefix_end=%zu prefix_length=%.3f m。",
+        static_cast<unsigned long long>(planner_ready_status_->goal_id),
+        planner_ready_status_->gate_collision_count,
+        escape_prefix_end, escape_prefix_length_m);
+    }
+  }
   if (safe && used_transform) {
     *used_transform = validation_transform;
   }

@@ -716,12 +716,15 @@ void MincoPlannerNode::finalizeAndCommitReference(
       }
     }
   }
-  if (robot_in_or_arming_tunnel || search_result.scan_turn || exploration_lidar_fov.has_value()) {
-    // 隧道内（含洞口锁定段与整车退洞段）以及盲区原地扫描段严格采用 BODY_YAW_FOLLOW；
-    // 无图探索段默认先置 BODY_YAW_FOLLOW（面向雷达视野），开阔安全区若小陀螺通过门禁则升为 SPIN。
+  const bool escape_commit = !safety.safe && !publish_unsafe_trajectory_ &&
+    escape_prefix_params_.enabled && escape_decision.allowed;
+  if (robot_in_or_arming_tunnel || search_result.scan_turn ||
+    exploration_lidar_fov.has_value() || escape_commit)
+  {
+    // 隧道内、盲区扫描与接触脱困段严格采用 BODY_YAW_FOLLOW（脱困期间禁止小陀螺自旋）。
     yaw_authority = ats_navigation_interfaces::msg::PlannerStatus::YAW_AUTHORITY_BODY_YAW_FOLLOW;
   }
-  if (spin_policy_.enabled && !force_body_yaw_follow_ && !search_result.scan_turn) {
+  if (spin_policy_.enabled && !force_body_yaw_follow_ && !search_result.scan_turn && !escape_commit) {
     ReferenceTrajectory spun = reference;
     if (const auto * bsq = map_snapshot->blocked_squared_cells.get();
       bsq && bsq->size() == planning_grid.data.size() && planning_grid.info.resolution > 0.0)
@@ -741,7 +744,6 @@ void MincoPlannerNode::finalizeAndCommitReference(
     spin_params.wheel_speed_limit = wheel_speed_time_scaling_params_.wheel_speed_limit;
     spin_params.wheel_radius_eff = std::hypot(
       wheel_speed_time_scaling_params_.wheel_offset_x, wheel_speed_time_scaling_params_.wheel_offset_y);
-    // 无图探索段末尾退出自旋对齐雷达前向；开阔终目标按配置保持小陀螺无缝衔接 MODE_IDLE_SPIN。
     spin_params.align_terminal_yaw = ctx.active_is_final_goal || exploration_lidar_fov.has_value();
     spin_params.keep_at_open_goal = spin_yaw_params_.keep_at_open_goal &&
       ctx.active_is_final_goal && !search_result.partial && !exploration_lidar_fov.has_value();
@@ -760,37 +762,32 @@ void MincoPlannerNode::finalizeAndCommitReference(
       reference = std::move(spun);
       safety = std::move(spun_safety);
       quality = quality_evaluator_.evaluate(
-        reference, clearance_esdf.get(), footprintSamples(planning_grid),
-        selected_trace.segment_durations);
+        reference, clearance_esdf.get(), footprintSamples(planning_grid), selected_trace.segment_durations);
       if (!robot_in_or_arming_tunnel) {
         yaw_authority = ats_navigation_interfaces::msg::PlannerStatus::YAW_AUTHORITY_SPIN;
       }
     } else if (attempted) {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), log_throttle_ms_,
-        "【小陀螺回退】自旋 yaw 未通过足迹门禁或序列无效，沿用规划 yaw。");
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), log_throttle_ms_, "【小陀螺回退】自旋 yaw 未通过足迹门禁或序列无效，沿用规划 yaw。");
     }
   }
-  // Escape-prefix geometry/depth is diagnostic, not an execution permission.
-  // All final references, including recovery and debug candidates, obey the
-  // same zero-collision contract. Keep the candidate machinery for diagnosis.
-  if (!safety.safe) {
-    RCLCPP_ERROR_THROTTLE(
-      get_logger(), *get_clock(), log_throttle_ms_,
-      "【最终提交拒绝】参考仍有 %zu 个足迹冲突；脱困前缀不豁免，保持急停。",
-      safety.collisions.size());
-    fail(ats_navigation_interfaces::msg::PlannerStatus::FAILURE_FOOTPRINT,
-      map_snapshot->generation);
+  if (!safety.safe && !escape_commit) {
+    RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), log_throttle_ms_,
+      "【最终提交拒绝】参考仍有 %zu 个足迹冲突；不满足脱困条件，保持急停。", safety.collisions.size());
+    fail(ats_navigation_interfaces::msg::PlannerStatus::FAILURE_FOOTPRINT, map_snapshot->generation);
     return;
+  }
+  if (escape_commit) {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), log_throttle_ms_,
+      "【脱困提交】放行有界单调脱困参考：冲突=%zu prefix_end=%zu length=%.3f m yaw_sweep=%.3f rad。",
+      escape_decision.collision_count, escape_decision.prefix_end,
+      escape_decision.prefix_length_m, escape_decision.prefix_yaw_sweep_rad);
   }
   nav_msgs::msg::Path control_reference;
   geometry_msgs::msg::TransformStamped control_from_grid;
   control_from_grid.header.frame_id.clear();
   if (!transformPathToGlobal(toPath(reference), control_reference, &control_from_grid)) {
-    RCLCPP_ERROR_THROTTLE(
-      get_logger(), *get_clock(), log_throttle_ms_, "【参考发布失败】控制坐标系转换失败，未发布 MINCO 参考。");
-    fail(ats_navigation_interfaces::msg::PlannerStatus::FAILURE_REFERENCE_TF,
-      map_snapshot->generation);
+    RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), log_throttle_ms_, "【参考发布失败】控制坐标系转换失败，未发布 MINCO 参考。");
+    fail(ats_navigation_interfaces::msg::PlannerStatus::FAILURE_REFERENCE_TF, map_snapshot->generation);
     return;
   }
   const double total_plan_wall_ms = elapsedWallMs();

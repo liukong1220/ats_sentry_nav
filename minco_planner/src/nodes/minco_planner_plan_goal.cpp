@@ -921,7 +921,7 @@ void MincoPlannerNode::planGoal(
     // 继续拒绝只会让唯一能挪走车的执行器拿不到轨迹，参见 escape_prefix.hpp 的说明。
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), log_throttle_ms_,
-      "【脱困候选】MINCO 轨迹驶离接触区，仍须通过最终零冲突门：冲突=%zu 起始偏移=%.3f m "
+      "【脱困候选】MINCO 轨迹驶离接触区，转交提交门与独立快照脱困复核：冲突=%zu 起始偏移=%.3f m "
       "prefix_end=%zu prefix_length=%.3f m prefix_yaw_sweep=%.3f rad.",
       escape_decision.collision_count, escape_decision.head_offset_m,
       escape_decision.prefix_end, escape_decision.prefix_length_m,

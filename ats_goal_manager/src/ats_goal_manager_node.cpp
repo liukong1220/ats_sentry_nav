@@ -205,6 +205,7 @@ void AtsGoalManagerNode::loadParameters() {
     0.0, declare_parameter<double>("replan_min_interval_sec", 2.0));
   progress_params.ego_blocked_escape_enabled =
     declare_parameter<bool>("ego_blocked_escape_enabled", false);
+  ego_blocked_escape_enabled_ = progress_params.ego_blocked_escape_enabled;
   progress_params.ego_blocked_escape_timeout_sec = std::max(
     0.0, declare_parameter<double>("ego_blocked_escape_timeout_sec", 3.0));
   progress_params.no_executable_plan_timeout_sec = std::max(

@@ -399,6 +399,7 @@ private:
   bool odom_tf_healthy_{false};
   PlanProgressWatchdog progress_watchdog_;
   PlanningSnapshotSafetyParams planning_snapshot_safety_params_;
+  bool ego_blocked_escape_enabled_{false};
   double ego_contact_max_depth_m_{0.0};
 
   rclcpp::Publisher<PlannerGoal>::SharedPtr planner_goal_pub_;
