@@ -3,11 +3,42 @@ import os
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, SetEnvironmentVariable
+from launch.actions import (
+    DeclareLaunchArgument,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+    SetEnvironmentVariable,
+    SetLaunchConfiguration,
+)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import IfElseSubstitution, LaunchConfiguration, PythonExpression, TextSubstitution
 from launch_ros.actions import Node
+
+
+def _resolve_chassis_from_params(params_path: str, chassis_arg: str, chassis_params_arg: str, assets_dir: str = ""):
+    chassis = (chassis_arg or "").strip().lower()
+    if not chassis:
+        raw = {}
+        if params_path and os.path.isfile(params_path):
+            with open(params_path, "r", encoding="utf-8") as handle:
+                raw = yaml.safe_load(handle) or {}
+        chassis = str(
+            ((raw.get("chassis_profile") or {}).get("ros__parameters") or {}).get("chassis_type", "")
+        ).strip().lower()
+    if chassis not in ("swerve", "omni_x"):
+        raise ValueError(
+            f"chassis_type must be 'swerve' or 'omni_x' (configured in {params_path!r} "
+            f"under chassis_profile.ros__parameters.chassis_type), got {chassis!r}"
+        )
+    cp_file = (chassis_params_arg or "").strip()
+    if not cp_file:
+        sibling = os.path.join(os.path.dirname(params_path), f"chassis_{chassis}.yaml") if params_path else ""
+        if sibling and os.path.isfile(sibling):
+            cp_file = sibling
+        elif assets_dir:
+            cp_file = os.path.join(assets_dir, "params", f"chassis_{chassis}.yaml")
+    return chassis, cp_file
 
 
 def _load_nav_defaults(pkg_dir):
@@ -68,15 +99,15 @@ def generate_launch_description():
     declarations = [
         DeclareLaunchArgument("use_identified_odometry", default_value=defaults["use_identified_odometry"]),
         DeclareLaunchArgument("namespace", default_value=defaults["namespace"]),
-        DeclareLaunchArgument("chassis_type", default_value=defaults["chassis_type"]),
+        DeclareLaunchArgument(
+            "chassis_type",
+            default_value="",
+            description="Optional override ('swerve' or 'omni_x'); empty reads chassis_profile.chassis_type from params_file.",
+        ),
         DeclareLaunchArgument(
             "chassis_params_file",
-            default_value=[
-                assets_dir,
-                TextSubstitution(text="/params/chassis_"),
-                chassis_type,
-                TextSubstitution(text=".yaml"),
-            ],
+            default_value="",
+            description="Optional override; empty auto-resolves chassis_<chassis_type>.yaml alongside params_file.",
         ),
         DeclareLaunchArgument("assets_dir", description="Root-owned maps, PCDs, parameters and RViz assets"),
         DeclareLaunchArgument("world", default_value=defaults["world"]),
@@ -217,10 +248,23 @@ def generate_launch_description():
         }.items(),
     )
 
+    def _apply_resolved_chassis(context):
+        chassis, cp_file = _resolve_chassis_from_params(
+            params_file.perform(context),
+            chassis_type.perform(context),
+            chassis_params_file.perform(context),
+            assets_dir.perform(context),
+        )
+        return [
+            SetLaunchConfiguration("chassis_type", chassis),
+            SetLaunchConfiguration("chassis_params_file", cp_file),
+        ]
+
     ld = LaunchDescription()
     ld.add_action(SetEnvironmentVariable("LD_LIBRARY_PATH", _filtered_ld_library_path()))
     for declaration in declarations:
         ld.add_action(declaration)
+    ld.add_action(OpaqueFunction(function=_apply_resolved_chassis))
     ld.add_action(prior_preflight)
     for action in (robot_state_publisher, livox, navigation, joy, rviz):
         ld.add_action(action)

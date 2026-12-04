@@ -3,9 +3,47 @@ import os
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, SetEnvironmentVariable
+from launch.actions import (
+    DeclareLaunchArgument,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+    SetEnvironmentVariable,
+    SetLaunchConfiguration,
+)
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import IfElseSubstitution, LaunchConfiguration, PythonExpression
+
+
+def _resolve_chassis_from_params(params_path: str, chassis_arg: str, chassis_params_arg: str):
+    chassis = (chassis_arg or "").strip().lower()
+    if not chassis:
+        raw = {}
+        if params_path and os.path.isfile(params_path):
+            with open(params_path, "r", encoding="utf-8") as handle:
+                raw = yaml.safe_load(handle) or {}
+        chassis = str(
+            ((raw.get("chassis_profile") or {}).get("ros__parameters") or {}).get("chassis_type", "")
+        ).strip().lower()
+    if chassis not in ("swerve", "omni_x"):
+        raise ValueError(
+            f"chassis_type must be 'swerve' or 'omni_x' (configured in {params_path!r} "
+            f"under chassis_profile.ros__parameters.chassis_type), got {chassis!r}"
+        )
+    cp_file = (chassis_params_arg or "").strip()
+    if not cp_file and params_path:
+        sibling = os.path.join(os.path.dirname(params_path), f"chassis_{chassis}.yaml")
+        if os.path.isfile(sibling):
+            cp_file = sibling
+    if not cp_file:
+        try:
+            candidate = os.path.join(
+                get_package_share_directory("ats_sentry_bringup"), "params", f"chassis_{chassis}.yaml"
+            )
+            if os.path.isfile(candidate):
+                cp_file = candidate
+        except Exception:
+            pass
+    return chassis, cp_file
 
 
 def _load_nav_defaults(pkg_dir):
@@ -52,8 +90,16 @@ def generate_launch_description():
     declarations = [
         DeclareLaunchArgument("use_identified_odometry", default_value=defaults["use_identified_odometry"]),
         DeclareLaunchArgument("namespace", default_value=defaults["namespace"]),
-        DeclareLaunchArgument("chassis_type", default_value=defaults["chassis_type"]),
-        DeclareLaunchArgument("chassis_params_file", default_value=""),
+        DeclareLaunchArgument(
+            "chassis_type",
+            default_value="",
+            description="Optional override ('swerve' or 'omni_x'); empty reads chassis_profile.chassis_type from params_file.",
+        ),
+        DeclareLaunchArgument(
+            "chassis_params_file",
+            default_value="",
+            description="Optional override; empty auto-resolves chassis_<chassis_type>.yaml alongside params_file.",
+        ),
         DeclareLaunchArgument("map", description="Static map YAML path"),
         DeclareLaunchArgument("prior_pcd_file", default_value=""),
         DeclareLaunchArgument("use_sim_time", default_value=defaults["use_sim_time"]),
@@ -155,11 +201,23 @@ def generate_launch_description():
         }.items(),
     )
 
+    def _apply_resolved_chassis(context):
+        chassis, cp_file = _resolve_chassis_from_params(
+            params_file.perform(context),
+            chassis_type.perform(context),
+            chassis_params_file.perform(context),
+        )
+        return [
+            SetLaunchConfiguration("chassis_type", chassis),
+            SetLaunchConfiguration("chassis_params_file", cp_file),
+        ]
+
     ld = LaunchDescription()
     ld.add_action(SetEnvironmentVariable("RCUTILS_LOGGING_BUFFERED_STREAM", "1"))
     ld.add_action(SetEnvironmentVariable("RCUTILS_COLORIZED_OUTPUT", "1"))
     for declaration in declarations:
         ld.add_action(declaration)
+    ld.add_action(OpaqueFunction(function=_apply_resolved_chassis))
     ld.add_action(localization)
     ld.add_action(navigation)
     return ld

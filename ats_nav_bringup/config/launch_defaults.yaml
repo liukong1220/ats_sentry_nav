@@ -3,7 +3,7 @@
 
 common:
   namespace: ""
-  chassis_type: "swerve"
+  # chassis_type 唯一默认源已收敛至 node_params.yaml（chassis_profile.ros__parameters.chassis_type），此处不再重复硬编码。
   world: "rmuc_2027"
   use_sim_time: "False"
   use_respawn: "False"
